@@ -6,7 +6,8 @@ const printer = require('./printer');
 const UNDO_MS = 3 * 60 * 1000;      // el mesero puede quitar lo que el mismo agrego en este lapso
 const DAY_CUT_HOUR = 6;             // el "dia" del bar termina a las 6 am
 const METHODS = ['Efectivo', 'Tarjeta', 'Transferencia'];
-const ROUND_GAP_MS = 2 * 60 * 1000; // productos agregados con menos de esto entre si son la misma ronda
+const PREP_MS = 18 * 60 * 60 * 1000; // lo no entregado deja de salir en preparacion despues de esto
+const STATIONS = ['barra', 'cocina', 'no'];
 const MAP = 100;                    // el mapa es un cuadrado de 100 x 100, igual que en public/app.js
 const SETUP_CODE = process.env.SETUP_CODE || '';
 
@@ -101,21 +102,13 @@ function orderView(orderId) {
     FROM order_items WHERE order_id = ? AND cancelled_at IS NULL
     GROUP BY product_id, name, price_cents ORDER BY MIN(id)`).all(orderId);
   o.total_cents = o.lines.reduce((s, l) => s + l.amount_cents, 0);
-  o.round = lastRound(orderId);
+  o.rounds = db.prepare(`SELECT r.id, r.number, r.created_at, u.name AS by_name FROM rounds r JOIN users u ON u.id = r.created_by
+    WHERE r.order_id = ? ORDER BY r.id`).all(orderId);
+  const items = db.prepare(`SELECT id, round_id, product_id, name, note, station, ready_at, delivered_at
+    FROM order_items WHERE order_id = ? AND cancelled_at IS NULL ORDER BY id`).all(orderId);
+  for (const r of o.rounds) r.items = items.filter((i) => i.round_id === r.id);
+  o.rounds = o.rounds.filter((r) => r.items.length);
   return o;
-}
-
-// Lo ultimo que pidio la mesa, para el boton "Otra ronda".
-function lastRound(orderId) {
-  const items = db.prepare('SELECT product_id, added_at FROM order_items WHERE order_id = ? AND cancelled_at IS NULL ORDER BY id DESC').all(orderId);
-  const qty = new Map();
-  let prev = null;
-  for (const it of items) {
-    if (prev !== null && prev - it.added_at > ROUND_GAP_MS) break;
-    qty.set(it.product_id, (qty.get(it.product_id) || 0) + 1);
-    prev = it.added_at;
-  }
-  return [...qty].reverse().map(([product_id, n]) => ({ product_id, qty: n }));
 }
 
 function openOrderOf(mesaId) {
@@ -231,7 +224,7 @@ route('POST', '/api/login', null, (c) => {
   }
   auth.registerOk(c.lockKey);
   c.addCookie(auth.sessionCookie(c.req, auth.createSession(u.id, c.device ? c.device.id : null)));
-  return { me: { id: u.id, name: u.name, role: u.role } };
+  return { me: { id: u.id, name: u.name, role: u.role, prep: !!u.prep } };
 });
 
 route('POST', '/api/logout', null, (c) => {
@@ -241,7 +234,7 @@ route('POST', '/api/logout', null, (c) => {
 });
 
 route('GET', '/api/catalog', 'any', () => ({
-  categories: db.prepare('SELECT id, name, icon, color FROM categories WHERE active = 1 ORDER BY sort, id').all(),
+  categories: db.prepare('SELECT id, name, icon, color, notes FROM categories WHERE active = 1 ORDER BY sort, id').all(),
   products: db.prepare(`
     SELECT p.id, p.category_id, p.name, p.icon, p.price_cents, p.stock,
       (SELECT COUNT(*) FROM order_items i WHERE i.product_id = p.id AND i.cancelled_at IS NULL AND i.added_at > ?) AS sold
@@ -252,10 +245,13 @@ route('GET', '/api/catalog', 'any', () => ({
 route('GET', '/api/mesas', 'any', () => ({
   mesas: db.prepare(`
     SELECT m.id, m.name, m.icon, m.shape, m.x, m.y, m.w, m.h, m.seats, o.id AS order_id, o.opened_at,
-      (SELECT COALESCE(SUM(price_cents), 0) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL) AS total_cents
+      (SELECT COALESCE(SUM(price_cents), 0) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL) AS total_cents,
+      (SELECT COUNT(*) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL AND delivered_at IS NULL) AS todo,
+      (SELECT COUNT(*) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL AND delivered_at IS NULL AND ready_at IS NOT NULL) AS ready
     FROM mesas m LEFT JOIN orders o ON o.mesa_id = m.id AND o.status = 'open'
     WHERE m.active = 1 ORDER BY m.sort, m.id`).all(),
   zones: zones(),
+  prep: prepRounds().length,
 }));
 
 route('GET', '/api/mesas/:id/order', 'any', (c) => {
@@ -264,31 +260,79 @@ route('GET', '/api/mesas/:id/order', 'any', (c) => {
   return { mesa, order: openOrderOf(mesa.id) };
 });
 
-// Agregar una unidad de un producto a la mesa (abre la cuenta si no hay).
-route('POST', '/api/mesas/:id/items', 'any', (c) => {
-  const productId = id(c.body.product_id);
-  const uid = text(c.body.uid, 64, 'el identificador');
+// Manda un pedido: abre la cuenta si no hay y guarda todo junto como una ronda.
+function addRound(c, uid, list) {
+  if (!Array.isArray(list) || !list.length) throw new HttpError(400, 'El pedido esta vacio');
+  if (list.length > 200) throw new HttpError(400, 'Son demasiados productos en un solo pedido');
   const order = tx(() => {
     const mesa = db.prepare('SELECT id FROM mesas WHERE id = ? AND active = 1').get(c.params.id);
     if (!mesa) throw new HttpError(404, 'La mesa no existe');
-    const dup = db.prepare('SELECT order_id FROM order_items WHERE uid = ?').get(uid);
+    const dup = db.prepare('SELECT order_id FROM rounds WHERE uid = ?').get(uid)
+      || db.prepare('SELECT order_id FROM order_items WHERE uid = ?').get(text(list[0].uid, 64, 'el identificador'));
     if (dup) return orderView(dup.order_id); // reintento del telefono: ya estaba guardado
-    const p = db.prepare('SELECT * FROM products WHERE id = ? AND active = 1').get(productId);
-    if (!p) throw new HttpError(404, 'El producto ya no esta disponible');
-    let o = db.prepare("SELECT id FROM orders WHERE mesa_id = ? AND status = 'open'").get(mesa.id);
     const now = Date.now();
-    if (!o) {
-      const r = db.prepare('INSERT INTO orders(mesa_id, opened_by, opened_at) VALUES(?,?,?)').run(mesa.id, c.me.id, now);
-      o = { id: Number(r.lastInsertRowid) };
+    let o = db.prepare("SELECT id FROM orders WHERE mesa_id = ? AND status = 'open'").get(mesa.id);
+    if (!o) o = { id: Number(db.prepare('INSERT INTO orders(mesa_id, opened_by, opened_at) VALUES(?,?,?)').run(mesa.id, c.me.id, now).lastInsertRowid) };
+    const number = db.prepare('SELECT COALESCE(MAX(number), 0) + 1 AS n FROM rounds WHERE order_id = ?').get(o.id).n;
+    const roundId = Number(db.prepare('INSERT INTO rounds(order_id, number, created_by, created_at, uid) VALUES(?,?,?,?,?)').run(o.id, number, c.me.id, now, uid).lastInsertRowid);
+    const product = db.prepare(`SELECT p.*, CASE WHEN p.station = '' THEN c.station ELSE p.station END AS place
+      FROM products p JOIN categories c ON c.id = p.category_id WHERE p.id = ?`);
+    const insert = db.prepare(`INSERT INTO order_items(order_id, round_id, product_id, name, price_cents, note, station, added_by, added_at, uid, ready_at, delivered_at, delivered_by)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    for (const it of list) {
+      const p = product.get(id(it && it.product_id));
+      if (!p || !p.active) throw new HttpError(404, `${p ? p.name : 'Un producto'} ya no esta disponible`);
+      // Lo que no se prepara (cover, descorche) nace entregado.
+      const done = p.place === 'no' ? now : null;
+      insert.run(o.id, roundId, p.id, p.name, p.price_cents, optText(it.note, 160), p.place, c.me.id, now, text(it.uid, 64, 'el identificador'), done, done, done && c.me.id);
+      // Stock libre: se descuenta si el producto lo lleva, pero nunca bloquea la venta.
+      db.prepare('UPDATE products SET stock = stock - 1 WHERE id = ? AND stock IS NOT NULL').run(p.id);
     }
-    db.prepare('INSERT INTO order_items(order_id, product_id, name, price_cents, added_by, added_at, uid) VALUES(?,?,?,?,?,?,?)')
-      .run(o.id, p.id, p.name, p.price_cents, c.me.id, now, uid);
-    // Stock libre: se descuenta si el producto lo lleva, pero nunca bloquea la venta.
-    db.prepare('UPDATE products SET stock = stock - 1 WHERE id = ? AND stock IS NOT NULL').run(p.id);
     return orderView(o.id);
   });
   broadcast();
   return { order };
+}
+route('POST', '/api/mesas/:id/rounds', 'any', (c) => addRound(c, text(c.body.uid, 64, 'el identificador'), c.body.items));
+// Version anterior de la pantalla: un producto a la vez.
+route('POST', '/api/mesas/:id/items', 'any', (c) => addRound(c, text(c.body.uid, 64, 'el identificador'), [c.body]));
+
+// ---------- preparacion ----------
+// Rondas con algo por preparar o por entregar, de la mas vieja a la mas nueva. Incluye mesas que ya pagaron.
+function prepRounds() {
+  const items = db.prepare(`
+    SELECT i.id, i.round_id, i.name, i.note, i.station, i.ready_at, i.delivered_at, i.cancelled_at, p.icon,
+           r.number, r.created_at, u.name AS by_name, m.name AS mesa_name, o.status
+    FROM rounds r JOIN order_items i ON i.round_id = r.id JOIN orders o ON o.id = r.order_id
+    JOIN mesas m ON m.id = o.mesa_id JOIN users u ON u.id = r.created_by JOIN products p ON p.id = i.product_id
+    WHERE r.created_at > ? AND i.delivered_at IS NULL AND o.status <> 'cancelled' ORDER BY r.id, i.id`).all(Date.now() - PREP_MS);
+  const rounds = new Map();
+  for (const i of items) {
+    if (!rounds.has(i.round_id)) {
+      rounds.set(i.round_id, { id: i.round_id, number: i.number, created_at: i.created_at, by_name: i.by_name, mesa_name: i.mesa_name, paid: i.status === 'paid', items: [] });
+    }
+    rounds.get(i.round_id).items.push({
+      id: i.id, name: i.name, note: i.note, station: i.station, icon: i.icon, ready_at: i.ready_at, delivered_at: null, cancelled: !!i.cancelled_at,
+    });
+  }
+  return [...rounds.values()].filter((r) => r.items.some((i) => !i.cancelled));
+}
+route('GET', '/api/prep', 'any', () => ({ rounds: prepRounds() }));
+
+// Marca productos como pedido, listo o entregado. Volver atras sirve para deshacer.
+route('POST', '/api/prep/mark', 'any', (c) => {
+  const ids = Array.isArray(c.body.items) ? c.body.items.slice(0, 300).map(id) : [];
+  const now = Date.now();
+  const run = {
+    pending: (i) => db.prepare('UPDATE order_items SET ready_at = NULL, delivered_at = NULL, delivered_by = NULL WHERE id = ? AND cancelled_at IS NULL').run(i),
+    ready: (i) => db.prepare('UPDATE order_items SET ready_at = COALESCE(ready_at, ?), delivered_at = NULL, delivered_by = NULL WHERE id = ? AND cancelled_at IS NULL').run(now, i),
+    delivered: (i) => db.prepare('UPDATE order_items SET ready_at = COALESCE(ready_at, ?), delivered_at = COALESCE(delivered_at, ?), delivered_by = COALESCE(delivered_by, ?) WHERE id = ? AND cancelled_at IS NULL').run(now, now, c.me.id, i),
+  };
+  const state = String(c.body.state);
+  if (!ids.length || !Object.hasOwn(run, state)) throw new HttpError(400, 'Dato invalido');
+  tx(() => ids.forEach(run[state]));
+  broadcast();
+  return { ok: true };
 });
 
 // Quitar una unidad. El mesero solo puede quitar lo que el mismo acaba de agregar;
@@ -302,7 +346,7 @@ route('POST', '/api/orders/:id/remove', 'any', (c) => {
     const item = db.prepare(`
       SELECT * FROM order_items
       WHERE order_id = ? AND product_id = ? AND price_cents = ? AND cancelled_at IS NULL
-      ORDER BY id DESC LIMIT 1`).get(o.id, productId, price);
+      ORDER BY delivered_at IS NOT NULL, id DESC LIMIT 1`).get(o.id, productId, price);
     if (!item) throw new HttpError(404, 'Ese producto ya no esta en la cuenta');
     const own = item.added_by === c.me.id && Date.now() - item.added_at < UNDO_MS;
     if (!admin && !own) throw new HttpError(403, 'Pide al encargado que lo quite', { need_admin: true });
@@ -386,7 +430,7 @@ route('GET', '/api/admin/data', 'admin', (c) => ({
     .map((d) => ({ ...d, current: !!c.device && c.device.id === d.id })),
   categories: db.prepare('SELECT * FROM categories ORDER BY sort, id').all(),
   products: db.prepare('SELECT * FROM products ORDER BY name').all(),
-  users: db.prepare('SELECT id, name, role, active FROM users ORDER BY id').all(),
+  users: db.prepare('SELECT id, name, role, prep, active FROM users ORDER BY id').all(),
   settings: getSettings(),
 }));
 
@@ -397,6 +441,7 @@ route('POST', '/api/admin/products', 'admin', (c) => {
   const categoryId = id(b.category_id);
   const price = pesosToCents(b.price);
   const active = b.active === false ? 0 : 1;
+  const station = STATIONS.includes(b.station) ? b.station : '';
   let stock = null;
   if (b.stock !== null && b.stock !== undefined && String(b.stock).trim() !== '') {
     stock = Number(b.stock);
@@ -406,16 +451,16 @@ route('POST', '/api/admin/products', 'admin', (c) => {
   if (b.id) {
     const old = db.prepare('SELECT * FROM products WHERE id = ?').get(id(b.id));
     if (!old) throw new HttpError(404, 'El producto no existe');
-    db.prepare('UPDATE products SET name=?, icon=?, category_id=?, price_cents=?, stock=?, active=? WHERE id=?')
-      .run(name, icon, categoryId, price, stock, active, old.id);
+    db.prepare('UPDATE products SET name=?, icon=?, category_id=?, price_cents=?, stock=?, active=?, station=? WHERE id=?')
+      .run(name, icon, categoryId, price, stock, active, b.station === undefined ? old.station : station, old.id);
     if (old.price_cents !== price) {
       audit(c.me.id, 'cambio_precio', `${name}: $${(old.price_cents / 100).toFixed(2)} -> $${(price / 100).toFixed(2)}`);
     }
     if (old.stock !== stock) audit(c.me.id, 'cambio_stock', `${name}: ${old.stock ?? 'libre'} -> ${stock ?? 'libre'}`);
     if (old.active !== active) audit(c.me.id, active ? 'activar_producto' : 'ocultar_producto', name);
   } else {
-    db.prepare('INSERT INTO products(name, icon, category_id, price_cents, stock, active) VALUES(?,?,?,?,?,?)')
-      .run(name, icon, categoryId, price, stock, active);
+    db.prepare('INSERT INTO products(name, icon, category_id, price_cents, stock, active, station) VALUES(?,?,?,?,?,?,?)')
+      .run(name, icon, categoryId, price, stock, active, station);
     audit(c.me.id, 'nuevo_producto', `${name} $${(price / 100).toFixed(2)}`);
   }
   broadcast();
@@ -429,10 +474,12 @@ route('POST', '/api/admin/categories', 'admin', (c) => {
   const sort = Number.isInteger(Number(b.sort)) ? Number(b.sort) : 0;
   const active = b.active === false ? 0 : 1;
   const col = color(b.color);
+  const station = STATIONS.includes(b.station) ? b.station : 'barra';
+  const notes = String(b.notes ?? '').split(',').map((n) => n.trim().slice(0, 24)).filter(Boolean).slice(0, 16).join(', ');
   if (b.id) {
-    db.prepare('UPDATE categories SET name=?, icon=?, sort=?, active=?, color=? WHERE id=?').run(name, icon, sort, active, col, id(b.id));
+    db.prepare('UPDATE categories SET name=?, icon=?, sort=?, active=?, color=?, station=?, notes=? WHERE id=?').run(name, icon, sort, active, col, station, notes, id(b.id));
   } else {
-    db.prepare('INSERT INTO categories(name, icon, sort, active, color) VALUES(?,?,?,?,?)').run(name, icon, sort, active, col);
+    db.prepare('INSERT INTO categories(name, icon, sort, active, color, station, notes) VALUES(?,?,?,?,?,?,?)').run(name, icon, sort, active, col, station, notes);
   }
   broadcast();
   return { ok: true };
@@ -480,6 +527,7 @@ route('POST', '/api/admin/users', 'admin', (c) => {
   const b = c.body;
   const name = text(b.name, 30, 'el nombre');
   const role = b.role === 'admin' ? 'admin' : 'mesero';
+  const prep = b.role === 'prep' ? 1 : 0;
   const active = b.active === false ? 0 : 1;
   const newPin = b.pin ? pin(b.pin) : null;
   tx(() => {
@@ -496,7 +544,7 @@ route('POST', '/api/admin/users', 'admin', (c) => {
         const admins = db.prepare("SELECT COUNT(*) n FROM users WHERE role = 'admin' AND active = 1").get().n;
         if (admins <= 1) throw new HttpError(409, 'Debe quedar al menos un encargado activo');
       }
-      db.prepare('UPDATE users SET name=?, role=?, active=? WHERE id=?').run(name, role, active, userId);
+      db.prepare('UPDATE users SET name=?, role=?, prep=?, active=? WHERE id=?').run(name, role, prep, active, userId);
       if (newPin) {
         const { salt, hash } = auth.makePin(newPin);
         db.prepare('UPDATE users SET pin_hash=?, pin_salt=? WHERE id=?').run(hash, salt, userId);
@@ -509,7 +557,7 @@ route('POST', '/api/admin/users', 'admin', (c) => {
     } else {
       if (!newPin) throw new HttpError(400, 'Falta el PIN');
       const { salt, hash } = auth.makePin(newPin);
-      db.prepare('INSERT INTO users(name, role, pin_hash, pin_salt, active) VALUES(?,?,?,?,?)').run(name, role, hash, salt, active);
+      db.prepare('INSERT INTO users(name, role, prep, pin_hash, pin_salt, active) VALUES(?,?,?,?,?,?)').run(name, role, prep, hash, salt, active);
       audit(c.me.id, 'nuevo_usuario', `${name} (${role})`);
     }
   });

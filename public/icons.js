@@ -43,6 +43,7 @@ const GLYPHS = {
   wc: '<path d="M12 3v18"/><circle class="f" cx="6" cy="5.500" r="2"/><circle cx="6" cy="5.500" r="2"/><path d="M3.500 10h5v5.500H7.500V20h-3v-4.500h-1z"/><circle class="f" cx="18" cy="5.500" r="2"/><circle cx="18" cy="5.500" r="2"/><path d="m18 10-3 6.500h1.500V20h3v-3.500H21z"/>',
   plant: '<path class="f" d="M7 15h10l-1.500 6h-7z"/><path d="M7 15h10l-1.500 6h-7zM12 15V8M12 10C8 10 6 7.500 6 4c4 0 6 2.500 6 6zM12 12c0-3.500 2-5.500 6-5.500 0 3.500-2 5.500-6 5.500z"/>',
   stairs: '<path d="M3 20h4.500v-4.500H12V11h4.500V6.500H21"/>',
+  bell: '<path class="f" d="M4 17a8 8 0 0 1 16 0z"/><path d="M4 17a8 8 0 0 1 16 0zM2.500 20h19M12 9V6M10 6h4"/>',
   plan: '<path d="M3.500 3.500h17v17h-17z"/><path class="f" d="M7 7h4v4H7zM14 7h3v7h-3zM7 14h4v3H7z"/><path d="M7 7h4v4H7zM14 7h3v7h-3zM7 14h4v3H7z"/>',
   grid: '<path class="f" d="M4 4h6.500v6.500H4zM13.500 4H20v6.500h-6.500zM4 13.500h6.500V20H4zM13.500 13.500H20V20h-6.500z"/><path d="M4 4h6.500v6.500H4zM13.500 4H20v6.500h-6.500zM4 13.500h6.500V20H4zM13.500 13.500H20V20h-6.500z"/>',
   move: '<path d="M12 3v18M3 12h18M9.500 5.500 12 3l2.500 2.500M9.500 18.500 12 21l2.500-2.500M5.500 9.500 3 12l2.500 2.500M18.500 9.500 21 12l-2.500 2.500"/>',

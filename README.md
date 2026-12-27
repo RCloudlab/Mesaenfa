@@ -39,7 +39,10 @@ Variables opcionales: `PORT`, `BARPOS_DATA` (carpeta de datos) y `TRUST_PROXY=1`
 - **Mesero:** entra con su PIN, elige la mesa en el mapa o en las tarjetas y toca los productos. El botón de abajo abre la cuenta para imprimir o cobrar.
 - **Encargado:** además ve **Editar plano** (debajo del mapa: arrastrar mesas, cambiarles número, tamaño y para cuántas personas son, agregar o quitar mesas, paredes y zonas) y los ajustes (productos, categorías, personal, corte, sistema).
 
-- **Otra ronda:** repite lo último que pidió la mesa. **Efectivo:** calcula el cambio.
+- **Pedidos por rondas:** los productos se juntan y salen al tocar **Enviar**. Los comentarios (sin hielo, poco dulce...) se eligen con botones; se cambian en Administrar, Categorías.
+- **Preparación** (la campana): lista de rondas para barra o cocina. Cada producto pasa de Pedido a Listo y a Entregado. En el mapa, el número de la esquina es lo que falta servir; en verde, lo que ya está listo.
+- **Puesto "Prepara":** esa persona entra directo a Preparación. Cada categoría o producto dice si va a barra, a cocina o no se prepara.
+- **Otra ronda:** repite la última ronda de la mesa. **Efectivo:** calcula el cambio.
 - El plano inicial sigue el croquis del local (`PLAN` en `server/db.js`) y se aplica una sola vez.
 
 ## Seguridad

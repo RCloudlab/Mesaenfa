@@ -172,7 +172,7 @@ function sessionUser(req) {
   const token = readCookie(req, 'sid');
   if (!token || !TOKEN_RE.test(token)) return null;
   const row = db.prepare(`
-    SELECT u.id, u.name, u.role, s.device_id FROM sessions s JOIN users u ON u.id = s.user_id
+    SELECT u.id, u.name, u.role, u.prep, s.device_id FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ? AND s.expires > ? AND u.active = 1`).get(sha(token), Date.now());
   if (!row) return null;
   if (deviceRequired()) {
@@ -180,7 +180,7 @@ function sessionUser(req) {
     const d = deviceOf(req);
     if (!d || d.id !== row.device_id) return null;
   }
-  return { id: row.id, name: row.name, role: row.role };
+  return { id: row.id, name: row.name, role: row.role, prep: !!row.prep };
 }
 
 function destroySession(req) {

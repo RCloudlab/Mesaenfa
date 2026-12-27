@@ -101,6 +101,20 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 `);
 
+// Cada vez que se manda un pedido es una ronda de la cuenta.
+db.exec(`
+CREATE TABLE IF NOT EXISTS rounds (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  number INTEGER NOT NULL,
+  created_by INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  uid TEXT NOT NULL UNIQUE             -- evita duplicados si el telefono reintenta
+);
+CREATE INDEX IF NOT EXISTS rounds_order ON rounds(order_id);
+CREATE INDEX IF NOT EXISTS rounds_at ON rounds(created_at);
+`);
+
 // Migraciones: columnas agregadas despues de la primera version.
 function addColumn(table, column, def) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -116,6 +130,17 @@ addColumn('mesas', 'x', 'INTEGER');
 addColumn('mesas', 'y', 'INTEGER');
 addColumn('mesas', 'w', 'INTEGER');
 addColumn('mesas', 'h', 'INTEGER');
+addColumn('users', 'prep', 'INTEGER NOT NULL DEFAULT 0');          // entra directo a la pantalla de preparacion
+addColumn('products', 'station', "TEXT NOT NULL DEFAULT ''");       // barra, cocina, no; vacio = la de su categoria
+addColumn('categories', 'notes', "TEXT NOT NULL DEFAULT ''");       // comentarios rapidos, separados por coma
+const newStations = addColumn('categories', 'station', "TEXT NOT NULL DEFAULT 'barra'");
+addColumn('order_items', 'round_id', 'INTEGER');
+addColumn('order_items', 'note', "TEXT NOT NULL DEFAULT ''");
+addColumn('order_items', 'station', "TEXT NOT NULL DEFAULT 'barra'");
+addColumn('order_items', 'ready_at', 'INTEGER');
+addColumn('order_items', 'delivered_at', 'INTEGER');
+addColumn('order_items', 'delivered_by', 'INTEGER');
+db.exec('CREATE INDEX IF NOT EXISTS items_round ON order_items(round_id)');
 const newSeats = addColumn('mesas', 'seats', 'INTEGER NOT NULL DEFAULT 4');   // para cuantas personas
 addColumn('orders', 'received_cents', 'INTEGER');
 
@@ -200,6 +225,25 @@ function loadMenu() {
   });
 }
 loadMenu();
+
+// Al estrenar las rondas: donde se prepara cada cosa y sus comentarios rapidos.
+if (newStations) {
+  const NOTES = {
+    Cerveza: 'Bien fría, Al tiempo, Con vaso, Vaso escarchado, Con limón, Sin sal, Sin chile, Con popote',
+    Tragos: 'Sin hielo, Poco hielo, Cargado, Suave, Poco dulce, Sin azúcar, Con agua mineral, Con refresco, Sin limón, Con popote',
+    Shots: 'Con limón y sal, Sin sal, Bien frío, Con sangrita',
+    Botellas: 'Con hielo, Con refrescos, Con agua mineral, Con jugo, Vasos extra',
+    'Sin alcohol': 'Sin hielo, Poco hielo, Al tiempo, Con limón, Sin azúcar, Con popote, Con vaso',
+    Botanas: 'Sin cebolla, Sin picante, Muy picante, Salsa aparte, Sin crema, Sin queso, Para llevar, Platos extra',
+  };
+  tx(() => {
+    for (const [name, notes] of Object.entries(NOTES)) db.prepare('UPDATE categories SET notes = ? WHERE name = ? COLLATE NOCASE').run(notes, name);
+    db.exec("UPDATE categories SET station = 'cocina' WHERE name = 'Botanas' COLLATE NOCASE");
+    db.exec("UPDATE products SET station = 'no' WHERE name IN ('Cover', 'Descorche', 'Billar 1 hora')");
+    // Lo vendido antes de esta version ya se sirvio.
+    db.exec('UPDATE order_items SET ready_at = added_at, delivered_at = added_at WHERE delivered_at IS NULL');
+  });
+}
 
 // Plano del bar, segun el croquis del local. El mapa es un cuadrado de 100 x 100:
 // [x, y, ancho, alto]. El primer lugar es la mesa larga del centro.

@@ -16,6 +16,8 @@ const GRID = 2;
 const ZONES = [['Entrada', 20, 8], ['Barra', 30, 10], ['Baños', 18, 10], ['Escenario', 24, 14], ['DJ', 14, 10], ['Pista', 26, 22],
   ['Billar', 22, 12], ['Terraza', 26, 16], ['VIP', 22, 18], ['Cocina', 20, 10], ['Caja', 14, 8], ['Bodega', 18, 10],
   ['Escaleras', 20, 8], ['Fumadores', 24, 10], ['Planta', 8, 8], ['', 30, 2]];
+const STATIONS = [['barra', 'Barra'], ['cocina', 'Cocina'], ['no', 'No se prepara']];
+const LATE_MIN = 10;   // minutos para marcar una ronda como atrasada
 const TOP = 'top';   // categoria especial: lo que mas se vende
 
 const S = {
@@ -34,10 +36,18 @@ const S = {
   offline: false,
   edit: null,          // plano en edicion: { mesas, zones, sel, undo }
   lastTap: null,
+  drafts: {},          // pedidos sin enviar, por mesa: [{ k, p, name, price, qty, notes }]
+  act: null,           // renglon del pedido al que se le ponen los comentarios
+  prep: [],            // rondas por preparar o entregar
+  prepCount: 0,
+  prepTab: 'preparar',
+  station: 'todo',
   admin: { tab: 'productos', data: null, report: null },
 };
 
 try { S.floorView = localStorage.getItem('floorView') === 'tarjetas' ? 'tarjetas' : 'mapa'; } catch (e) { /* sin permiso */ }
+try { S.station = localStorage.getItem('station') || 'todo'; } catch (e) { /* sin permiso */ }
+try { S.drafts = JSON.parse(localStorage.getItem('drafts') || '{}'); } catch (e) { S.drafts = {}; }
 
 // ---------- utilidades ----------
 function h(tag, attrs, ...kids) {
@@ -100,11 +110,13 @@ function applyTheme() {
 }
 
 let toastTimer;
-function toast(msg) {
-  $toast.textContent = msg;
-  $toast.className = 'on';
+// Con accion, el aviso lleva un boton (por ejemplo Deshacer) y dura mas.
+function toast(msg, label, action) {
+  $toast.replaceChildren(h('span', {}, msg));
+  if (action) $toast.append(h('button', { onclick: () => { $toast.className = ''; action(); } }, label));
+  $toast.className = 'on' + (action ? ' act' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { $toast.className = ''; }, 2200);
+  toastTimer = setTimeout(() => { $toast.className = ''; }, action ? 6000 : 2200);
 }
 
 async function api(path, body) {
@@ -235,6 +247,8 @@ async function withAdmin(fn) {
 // ---------- cola de pedidos (aguanta cortes de internet) ----------
 let queue = [];
 try { queue = JSON.parse(localStorage.getItem('queue') || '[]'); } catch (e) { queue = []; }
+// Cada entrada es una ronda { t: mesa, u, items: [{ p, u, n }], lines }. Las de la version anterior eran de un producto.
+queue = queue.map((q) => (q.items ? q : { t: q.t, u: q.u, items: [{ p: q.p, u: q.u, n: '' }], lines: [] }));
 let flushing = false;
 function saveQueue() {
   try { localStorage.setItem('queue', JSON.stringify(queue)); } catch (e) { /* sin espacio */ }
@@ -242,7 +256,7 @@ function saveQueue() {
 
 // Redibuja solo las pantallas de operacion; en formularios se perderia lo escrito.
 function repaint() {
-  if (S.view === 'mesa' || (S.view === 'mesas' && !S.edit)) render();
+  if (S.view === 'mesa' || S.view === 'prep' || (S.view === 'mesas' && !S.edit)) render();
 }
 
 async function flush() {
@@ -251,7 +265,7 @@ async function flush() {
   while (queue.length) {
     const it = queue[0];
     try {
-      const r = await api(`/api/mesas/${it.t}/items`, { product_id: it.p, uid: it.u });
+      const r = await api(`/api/mesas/${it.t}/rounds`, { uid: it.u, items: it.items.map((i) => ({ product_id: i.p, uid: i.u, note: i.n })) });
       queue.shift();
       saveQueue();
       if (S.mesa && S.mesa.id === it.t) S.order = r.order;
@@ -267,7 +281,10 @@ async function flush() {
       if (e.status === 401) { flushing = false; return; } // se reenvia al volver a entrar
       queue.shift();
       saveQueue();
-      toast(e.message);
+      // No se pierde nada: lo que no entro regresa a "sin enviar".
+      S.drafts[it.t] = [...it.lines, ...(S.drafts[it.t] || [])];
+      saveDrafts();
+      toast('No se envió: ' + e.message);
       repaint();
     }
   }
@@ -279,7 +296,7 @@ function pendingHere() {
 }
 
 function pendingCount() {
-  return queue.length;
+  return queue.reduce((n, q) => n + q.items.length, 0);
 }
 
 // Cuenta que se muestra: lo guardado en el servidor + lo que aun esta en cola.
@@ -287,15 +304,17 @@ function lines() {
   const out = (S.order ? S.order.lines : []).map((l) => ({ ...l }));
   for (const q of queue) {
     if (!S.mesa || q.t !== S.mesa.id) continue;
-    const p = S.catalog.products.find((x) => x.id === q.p);
-    if (!p) continue;
-    let l = out.find((x) => x.product_id === p.id && x.price_cents === p.price_cents);
-    if (!l) {
-      l = { product_id: p.id, name: p.name, price_cents: p.price_cents, qty: 0, amount_cents: 0 };
-      out.push(l);
+    for (const it of q.items) {
+      const p = S.catalog.products.find((x) => x.id === it.p);
+      if (!p) continue;
+      let l = out.find((x) => x.product_id === p.id && x.price_cents === p.price_cents);
+      if (!l) {
+        l = { product_id: p.id, name: p.name, price_cents: p.price_cents, qty: 0, amount_cents: 0 };
+        out.push(l);
+      }
+      l.qty += 1;
+      l.amount_cents += p.price_cents;
     }
-    l.qty += 1;
-    l.amount_cents += p.price_cents;
   }
   return out;
 }
@@ -331,6 +350,7 @@ async function loadMesas() {
   const r = await api('/api/mesas');
   S.mesas = r.mesas;
   S.zones = r.zones;
+  S.prepCount = r.prep;
   saveBoot();
 }
 async function loadOrder() {
@@ -364,12 +384,13 @@ async function refresh() {
   if (!S.me || S.view === 'admin' || S.edit) return;
   try {
     if (S.view === 'mesas') await loadMesas();
+    else if (S.view === 'prep') await loadPrep();
     else if (S.view === 'mesa') { await loadCatalog(); await loadOrder(); }
     render();
   } catch (e) { /* se reintenta con el siguiente aviso */ }
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) { refresh(); flush(); }
+  if (!document.hidden) { refresh(); flush(); keepAwake(); }
 });
 
 // ---------- navegacion ----------
@@ -395,6 +416,7 @@ async function go(view) {
   try {
     if (view === 'mesas') await loadMesas();
     if (view === 'mesa') await loadOrder();
+    if (view === 'prep') { S.prepSeen = null; await loadPrep(); }
     if (view === 'admin') { await loadAdmin(); await loadReport(); }
   } catch (e) {
     if (!S.me) return;
@@ -410,17 +432,18 @@ async function go(view) {
   S.view = view;
   window.scrollTo(0, 0);
   render();
+  keepAwake();
 }
 
 async function enter() {
   connectEvents();
   try { await loadCatalog(); } catch (e) { if (!e.network) toast(e.message); }
-  await go('mesas');
+  await go(S.me.prep ? 'prep' : 'mesas');
   flush();
 }
 
 async function start() {
-  const working = S.me && (S.view === 'mesa' || S.view === 'mesas');
+  const working = S.me && ['mesa', 'mesas', 'prep'].includes(S.view);
   let st;
   try {
     st = await api('/api/state');
@@ -471,25 +494,117 @@ async function logout() {
 }
 
 // ---------- acciones de la comanda ----------
-function addProduct(productId, qty) {
-  if (!S.catalog.products.some((p) => p.id === productId)) { toast('Ya no está disponible'); return; }
-  for (let i = 0; i < (qty || 1); i++) queue.push({ t: S.mesa.id, p: productId, u: uid() });
-  saveQueue();
+function saveDrafts() {
+  for (const t in S.drafts) if (!S.drafts[t].length) delete S.drafts[t];
+  try { localStorage.setItem('drafts', JSON.stringify(S.drafts)); } catch (e) { /* sin espacio */ }
+}
+function draft() {
+  return S.drafts[S.mesa.id] || [];
+}
+const countOf = (list) => list.reduce((n, l) => n + l.qty, 0);
+const totalOf = (list) => list.reduce((n, l) => n + l.qty * l.price, 0);
+const newLine = (p, qty, notes) => ({ k: uid(), p: p.id, name: p.name, price: p.price_cents, qty, notes });
+
+// Tocar un producto lo junta en el pedido; no sale a preparacion hasta tocar Enviar.
+function addProduct(productId) {
+  const p = S.catalog.products.find((x) => x.id === productId);
+  if (!p) { toast('Ya no está disponible'); return; }
+  const list = S.drafts[S.mesa.id] = draft();
+  let l = list.find((x) => x.k === S.act && x.p === p.id) || list.find((x) => x.p === p.id && !x.notes.length);
+  if (l) l.qty += 1;
+  else { l = newLine(p, 1, []); list.push(l); }
+  S.act = l.k;
   S.lastTap = { id: productId, at: Date.now() };
+  saveDrafts();
   render();
+}
+function lessDraft(l) {
+  l.qty -= 1;
+  if (l.qty <= 0) S.drafts[S.mesa.id] = draft().filter((x) => x !== l);
+  saveDrafts();
+  render();
+}
+function lessProduct(productId) {
+  const mine = draft().filter((l) => l.p === productId);
+  lessDraft(mine.find((l) => l.k === S.act) || mine[mine.length - 1]);
+}
+function toggleNote(l, note) {
+  l.notes = l.notes.includes(note) ? l.notes.filter((n) => n !== note) : [...l.notes, note];
+  saveDrafts();
+  render();
+}
+// "2 Cubas" y solo una va sin hielo: se aparta una en su propio renglon.
+function splitOne(l) {
+  l.qty -= 1;
+  const one = { ...l, k: uid(), qty: 1, notes: [...l.notes] };
+  draft().push(one);
+  S.act = one.k;
+  saveDrafts();
+  render();
+}
+function notesFor(productId) {
+  const p = S.catalog.products.find((x) => x.id === productId);
+  const c = p && S.catalog.categories.find((x) => x.id === p.category_id);
+  return ((c && c.notes) || '').split(',').map((n) => n.trim()).filter(Boolean);
+}
+// Botones de comentarios del renglon en curso: se elige, no se escribe.
+function noteChips(l) {
+  const all = notesFor(l.p);
+  return [
+    ...[...all, ...l.notes.filter((n) => !all.includes(n))].map((n) => h('button', {
+      class: l.notes.includes(n) ? 'on' : '', 'aria-pressed': String(l.notes.includes(n)), onclick: () => toggleNote(l, n),
+    }, n)),
+    l.qty > 1 && all.length > 0 && h('button', { class: 'split', onclick: () => splitOne(l) }, 'Solo a 1'),
+  ];
+}
+
+function sendRound(mesaId, list) {
+  const items = list.flatMap((l) => Array.from({ length: l.qty }, () => ({ p: l.p, u: uid(), n: l.notes.join(', ') })));
+  if (items.length > 200) { toast('Son demasiados, envíalo en partes'); return false; }
+  queue.push({ t: mesaId, u: uid(), items, lines: list });
+  saveQueue();
   flush();
+  return true;
+}
+function sendDraft() {
+  const n = countOf(draft());
+  if (!n || !sendRound(S.mesa.id, draft())) return;
+  delete S.drafts[S.mesa.id];
+  S.act = null;
+  saveDrafts();
+  render();
+  toast(S.offline ? 'Se envía al volver la señal' : `Pedido enviado: ${n}`);
+}
+
+// Al salir de la mesa con algo sin enviar se pregunta, para que no se quede olvidado.
+function leaveMesa() {
+  const n = countOf(draft());
+  const out = () => { closeAll(); S.act = null; go('mesas'); };
+  if (!n) { out(); return; }
+  openModal((m) => [
+    head('Falta enviar el pedido', () => m.close()),
+    draftList(false),
+    h('button', { class: 'primary wide', onclick: () => { sendDraft(); out(); } }, h('span', {}, 'Enviar'), h('span', {}, n)),
+    h('div', { class: 'row gap' },
+      h('button', { onclick: out }, 'Dejar para después'),
+      h('button', { class: 'bad', onclick: () => { delete S.drafts[S.mesa.id]; saveDrafts(); out(); } }, 'Borrar')),
+  ]);
+}
+
+function draftList(edit) {
+  return h('div', { class: 'draft' }, draft().map((l) => h('div', { class: 'dline' },
+    h('div', { class: 'line' },
+      h(edit ? 'button' : 'div', { class: 'nm', onclick: edit ? () => { S.act = S.act === l.k ? null : l.k; render(); } : null },
+        edit ? l.name : `${l.qty} ${l.name}`, l.notes.length > 0 ? h('small', { class: 'nt' }, l.notes.join(', ')) : edit && notesFor(l.p).length > 0 && l.k !== S.act && h('small', {}, 'Agregar comentario')),
+      edit && h('div', { class: 'step' },
+        h('button', { 'aria-label': 'Quitar uno', onclick: () => lessDraft(l) }, '−'),
+        h('span', {}, l.qty),
+        h('button', { 'aria-label': 'Agregar uno', onclick: () => { l.qty += 1; saveDrafts(); render(); } }, '+'))),
+    edit && l.k === S.act && notesFor(l.p).length > 0 && h('div', { class: 'chips' }, noteChips(l)))));
 }
 
 async function removeOne(line) {
-  if (flushing) { toast('Espera un momento'); return; }
-  for (let i = queue.length - 1; i >= 0; i--) {
-    if (queue[i].t === S.mesa.id && queue[i].p === line.product_id) {
-      queue.splice(i, 1);
-      saveQueue();
-      render();
-      return;
-    }
-  }
+  if (flushing || pendingHere()) { toast('Espera a que se envíe el pedido'); return; }
   if (!S.order) return;
   const orderId = S.order.id;
   try {
@@ -500,24 +615,142 @@ async function removeOne(line) {
   } catch (e) { toast(e.message); }
 }
 
-// "Otra ronda": repite lo ultimo que pidio la mesa, con confirmacion.
+// "Otra ronda": repite la ultima ronda de la mesa con todo y comentarios.
 function roundItems() {
-  if (!S.order || pendingHere()) return [];
-  return (S.order.round || []).map((r) => ({ ...r, p: S.catalog.products.find((x) => x.id === r.product_id) })).filter((r) => r.p);
+  if (!S.order || !S.order.rounds || pendingHere()) return [];
+  for (const r of [...S.order.rounds].reverse()) {
+    const list = groupItems(r.items.filter((i) => i.station !== 'no'))
+      .map((g) => ({ g, p: S.catalog.products.find((x) => x.id === g.product_id) })).filter((x) => x.p)
+      .map(({ g, p }) => newLine(p, g.qty, g.note ? g.note.split(', ') : []));
+    if (list.length) return list;
+  }
+  return [];
 }
 function roundDialog() {
-  const items = roundItems();
-  if (!items.length) return;
-  const total = items.reduce((a, r) => a + r.qty * r.p.price_cents, 0);
+  const list = roundItems();
+  if (!list.length) return;
   openModal((m) => [
     head('Otra ronda', () => m.close()),
-    h('div', { class: 'round' }, items.map((r) => h('div', { vars: { '--c': catColor(r.p.category_id) } },
-      glyph(r.p.icon), h('b', {}, r.qty), h('span', {}, r.p.name)))),
+    h('div', { class: 'round' }, list.map((l) => {
+      const p = S.catalog.products.find((x) => x.id === l.p);
+      return h('div', { vars: { '--c': catColor(p.category_id) } }, glyph(p.icon), h('b', {}, l.qty), h('span', {}, l.name, l.notes.length > 0 && h('small', { class: 'nt' }, l.notes.join(', '))));
+    })),
     h('button', {
       class: 'primary wide',
-      onclick: () => { m.close(); for (const r of items) addProduct(r.product_id, r.qty); toast('Ronda agregada'); },
-    }, h('span', {}, 'Agregar'), h('span', {}, money(total))),
+      onclick: () => { m.close(); if (sendRound(S.mesa.id, list)) { toast('Ronda enviada'); render(); } },
+    }, h('span', {}, 'Enviar'), h('span', {}, money(totalOf(list)))),
+    h('button', {
+      class: 'add',
+      onclick: () => { m.close(); S.drafts[S.mesa.id] = [...draft(), ...list]; S.act = list[list.length - 1].k; saveDrafts(); render(); },
+    }, 'Cambiar algo'),
   ]);
+}
+
+// ---------- rondas: pedido, listo, entregado ----------
+// Junta los iguales (mismo producto y comentario) de una ronda.
+function groupItems(items) {
+  const out = new Map();
+  for (const i of items) {
+    const key = [i.name, i.note, !!i.cancelled].join('|');
+    const g = out.get(key) || { product_id: i.product_id, name: i.name, note: i.note, icon: i.icon, cancelled: !!i.cancelled, qty: 0, items: [] };
+    g.qty += 1;
+    g.items.push(i);
+    out.set(key, g);
+  }
+  return [...out.values()];
+}
+const isReady = (i) => !!i.ready_at && !i.delivered_at;
+function stateName(items) {
+  if (items.every((i) => i.delivered_at)) return ['Entregado', 'done'];
+  const left = items.filter((i) => !i.delivered_at);
+  return left.every((i) => i.ready_at) ? ['Listo', 'ready'] : left.some((i) => i.ready_at) ? ['Listo en parte', 'ready'] : ['Pedido', 'asked'];
+}
+
+let marking = false;
+async function mark(items, state) {
+  if (marking) return;
+  marking = true;
+  // Como estaba cada uno, para poder deshacer.
+  const before = { pending: [], ready: [], delivered: [] };
+  for (const i of items) before[i.delivered_at ? 'delivered' : i.ready_at ? 'ready' : 'pending'].push(i.id);
+  try {
+    await api('/api/prep/mark', { items: items.map((i) => i.id), state });
+    toast({ ready: 'Listo', delivered: 'Entregado', pending: 'Regresó a pedido' }[state], 'Deshacer', async () => {
+      try {
+        for (const s in before) if (before[s].length) await api('/api/prep/mark', { items: before[s], state: s });
+        refresh();
+      } catch (e) { toast(e.message); }
+    });
+    await refresh();
+  } catch (e) { toast(e.message); }
+  marking = false;
+}
+
+// Rondas de la mesa: arriba lo que falta por servir; lo entregado queda plegado.
+function mesaRounds() {
+  const rounds = (S.order && S.order.rounds) || [];
+  const waiting = queue.filter((q) => q.t === S.mesa.id);
+  const open = rounds.filter((r) => r.items.some((i) => !i.delivered_at));
+  const done = rounds.filter((r) => r.items.every((i) => i.delivered_at));
+  const title = (r, right) => h('div', { class: 'rhead' }, h('b', {}, 'Ronda ' + r.number), h('span', {}, `${hour(r.created_at)}, ${r.by_name}`), right);
+  return [
+    waiting.length > 0 && h('div', { class: 'rnd' }, h('div', { class: 'rhead' }, h('b', {}, 'Enviando'), h('span', {}, `${waiting.reduce((n, q) => n + q.items.length, 0)} productos`))),
+    open.length > 0 && h('h3', {}, 'Falta servir'),
+    open.map((r) => {
+      const left = r.items.filter((i) => !i.delivered_at);
+      const [label, cls] = stateName(r.items);
+      return h('div', { class: 'rnd' }, title(r, h('i', { class: 'st ' + cls }, label)),
+        groupItems(left).map((g) => h('button', { class: 'ritem' + (g.items.every(isReady) ? ' ready' : ''), 'aria-label': 'Entregar ' + g.name, onclick: () => mark(g.items, 'delivered') },
+          h('b', {}, g.qty), h('span', {}, g.name, g.note && h('small', { class: 'nt' }, g.note)), h('i', { class: 'box' }))),
+        h('button', { class: 'mid deliver', onclick: () => mark(left, 'delivered') }, glyph('check'), 'Entregar todo'));
+    }),
+    done.length > 0 && h('details', { open: !!S.showDone, ontoggle: (e) => { S.showDone = e.target.open; } },
+      h('summary', {}, done.length === 1 ? '1 ronda entregada' : `${done.length} rondas entregadas`),
+      done.map((r) => h('div', { class: 'rnd' }, title(r),
+        groupItems(r.items).map((g) => h('div', { class: 'ritem' }, h('b', {}, g.qty), h('span', {}, g.name, g.note && h('small', { class: 'nt' }, g.note))))))),
+  ];
+}
+
+// ---------- preparacion ----------
+let audio;
+document.addEventListener('pointerdown', () => {
+  // El iPhone solo deja sonar despues de un toque.
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+  } catch (e) { /* sin sonido */ }
+});
+function beep() {
+  if (!audio || audio.state !== 'running') return;
+  for (const [at, hz] of [[0, 880], [0.18, 1175]]) {
+    const o = audio.createOscillator();
+    const g = audio.createGain();
+    o.frequency.value = hz;
+    g.gain.setValueAtTime(0.25, audio.currentTime + at);
+    g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + at + 0.16);
+    o.connect(g).connect(audio.destination);
+    o.start(audio.currentTime + at);
+    o.stop(audio.currentTime + at + 0.17);
+  }
+}
+// La pantalla de preparacion no se apaga sola (donde el telefono lo permite).
+let wake = null;
+async function keepAwake() {
+  try {
+    if (S.view === 'prep' && !document.hidden) {
+      if (!wake || wake.released) wake = await navigator.wakeLock.request('screen');
+    } else if (wake) { const w = wake; wake = null; await w.release(); }
+  } catch (e) { /* no disponible */ }
+}
+
+const inStation = (i) => S.station === 'todo' || i.station === S.station;
+async function loadPrep() {
+  S.prep = (await api('/api/prep')).rounds;
+  const mine = S.prep.filter((r) => r.items.some((i) => inStation(i) && !i.ready_at && !i.cancelled)).map((r) => r.id);
+  // S.prepSeen es la ronda mas nueva que ya se vio: solo suena con lo que llega despues.
+  const newest = Math.max(0, ...S.prep.map((r) => r.id));
+  if (S.prepSeen != null && mine.some((id) => id > S.prepSeen)) beep();
+  S.prepSeen = Math.max(S.prepSeen || 0, newest);
 }
 
 // Dibuja el ticket con los mismos bloques que usa la termica (ver server/printer.js).
@@ -552,6 +785,7 @@ function showPrint(r) {
 }
 
 function ready() {
+  if (draft().length) { toast('Primero envía o borra lo que está sin enviar'); return false; }
   if (!S.order || pendingHere()) { toast('Aún hay pedidos por enviar, espera un momento'); return false; }
   return true;
 }
@@ -574,6 +808,7 @@ function payDialog() {
   const orderId = S.order.id;
   const total = S.order.total_cents;
   const mesa = S.mesa;
+  const missing = groupItems((S.order.rounds || []).flatMap((r) => r.items).filter((i) => !i.delivered_at).map((i) => ({ ...i, note: '' })));
   let step = 'method';
   let received = total;
   let busy = false;
@@ -595,7 +830,8 @@ function payDialog() {
     busy = false;
   };
   openModal((m) => {
-    const title = [head('Cobrar ' + mesaLabel(mesa.name), () => m.close()), h('div', { class: 'due' }, money(total))];
+    const title = [head('Cobrar ' + mesaLabel(mesa.name), () => m.close()), h('div', { class: 'due' }, money(total)),
+      missing.length > 0 && h('p', { class: 'missing' }, 'Falta servir: ' + missing.map((g) => `${g.qty} ${g.name}`).join(', '))];
     if (step === 'method') {
       return [title, h('div', { class: 'methods' }, METHODS.map(([name, ico]) => h('button', {
         onclick: () => { if (name === 'Efectivo') { step = 'cash'; paint(m); } else pay(m, name); },
@@ -649,10 +885,19 @@ function accountBody(onclose) {
   const ls = lines();
   const total = ls.reduce((s, l) => s + l.amount_cents, 0);
   const title = head(onclose ? 'Cuenta' : 'Cuenta de ' + mesaLabel(S.mesa.name), onclose);
-  if (!ls.length) return [title, h('div', { class: 'empty' }, 'Toca un producto para abrir la cuenta')];
+  const d = draft();
+  const unsent = d.length > 0 && [
+    h('h3', {}, 'Sin enviar'),
+    draftList(true),
+    h('button', { class: 'primary wide', onclick: sendDraft }, h('span', {}, 'Enviar pedido'), h('span', {}, money(totalOf(d)))),
+  ];
+  if (!ls.length) return [title, unsent || h('div', { class: 'empty' }, 'Toca un producto para empezar el pedido')];
   const icon = (id) => (S.catalog.products.find((p) => p.id === id) || {});
   return [
     title,
+    unsent,
+    mesaRounds(),
+    h('h3', {}, 'Cuenta'),
     h('div', { class: 'lines' }, ls.map((l) => {
       const p = icon(l.product_id);
       return h('div', { class: 'line', vars: { '--c': catColor(p.category_id) } },
@@ -661,7 +906,7 @@ function accountBody(onclose) {
         h('div', { class: 'step' },
           h('button', { 'aria-label': 'Quitar uno', onclick: () => removeOne(l) }, '−'),
           h('span', {}, l.qty),
-          h('button', { 'aria-label': 'Agregar uno', onclick: () => addProduct(l.product_id) }, '+')),
+          h('button', { 'aria-label': 'Agregar uno', onclick: () => { addProduct(l.product_id); toast('Quedó en Sin enviar'); } }, '+')),
         h('div', { class: 'amt' }, money(l.amount_cents)));
     })),
     h('div', { class: 'total' }, h('span', {}, 'Total'), h('b', {}, money(total))),
@@ -685,6 +930,7 @@ function openMesa(t) {
   S.mesa = { id: t.id, name: t.name, icon: t.icon };
   S.order = null;
   S.cat = null;   // cada mesa empieza en la primera categoria
+  S.act = null;
   pickCat();
   go('mesa');
 }
@@ -703,9 +949,12 @@ function mesaButton(t, cls) {
   const busy = !!t.order_id;
   return h('button', {
     class: cls + (busy ? ' busy' : ''),
-    'aria-label': mesaLabel(t.name) + (busy ? ', ocupada, ' + money(t.total_cents) : ', libre') + (t.seats ? `, ${t.seats} personas` : ''),
+    'aria-label': mesaLabel(t.name) + (busy ? ', ocupada, ' + money(t.total_cents) : ', libre') + (t.todo ? `, faltan ${t.todo} por servir, ${t.ready} listos` : '') + (S.drafts[t.id] ? ', pedido sin enviar' : '') + (t.seats ? `, ${t.seats} personas` : ''),
     onclick: () => openMesa(t),
-  }, mesaFace(t), cls === 'card' && busy && t.seats > 0 && h('span', { class: 'cap corner' }, glyph('user'), t.seats));
+  }, mesaFace(t),
+  S.drafts[t.id] ? h('span', { class: 'todo unsent' }, '!')
+    : t.todo > 0 && h('span', { class: 'todo' + (t.ready > 0 ? ' ready' : '') }, t.ready > 0 ? glyph('check') : null, t.ready || t.todo),
+  cls === 'card' && busy && t.seats > 0 && h('span', { class: 'cap corner' }, glyph('user'), t.seats));
 }
 function mesaClass(t) {
   return 'mesa' + (t.shape === 'round' ? ' circle' : '') + (t.w < 15 || t.h < 15 ? ' small' : '');
@@ -1037,6 +1286,7 @@ function editProduct(p) {
     { k: 'category_id', label: 'Categoría', type: 'select', options: cats.map((c) => [c.id, c.name]) },
     { k: 'icon', label: 'Ícono', type: 'emoji' },
     { k: 'stock', label: 'Stock (vacío = libre)', type: 'number' },
+    { k: 'station', label: 'Se prepara en', type: 'select', options: [['', 'Lo mismo que su categoría'], ...STATIONS] },
     { k: 'active', label: 'Se vende', type: 'check' },
   ], { ...p, price: p.id ? p.price_cents / 100 : '', category_id: p.category_id || cats[0].id },
   (out) => api('/api/admin/products', out));
@@ -1081,6 +1331,8 @@ function editCategory(c) {
     { k: 'name', label: 'Nombre', max: 30 },
     { k: 'icon', label: 'Ícono', type: 'emoji' },
     { k: 'color', label: 'Color', type: 'color' },
+    { k: 'station', label: 'Se prepara en', type: 'select', options: STATIONS },
+    { k: 'notes', label: 'Comentarios rápidos, separados por coma', max: 400, hint: 'Sin hielo, Poco hielo, Con limón' },
     { k: 'sort', label: 'Orden', type: 'number' },
     { k: 'active', label: 'Visible', type: 'check' },
   ], { sort: 0, ...c }, (out) => api('/api/admin/categories', out));
@@ -1089,10 +1341,10 @@ function editCategory(c) {
 function editUser(u) {
   formModal(u.id ? 'Persona' : 'Nueva persona', [
     { k: 'name', label: 'Nombre', max: 30 },
-    { k: 'role', label: 'Puesto', type: 'select', options: [['mesero', 'Mesero'], ['admin', 'Encargado']] },
+    { k: 'role', label: 'Puesto', type: 'select', options: [['mesero', 'Mesero'], ['prep', 'Prepara (barra o cocina)'], ['admin', 'Encargado']] },
     { k: 'pin', label: u.id ? 'PIN nuevo (vacío = no cambia)' : 'PIN de 4 números', type: 'pin' },
     { k: 'active', label: 'Puede entrar', type: 'check' },
-  ], { role: 'mesero', ...u }, (out) => api('/api/admin/users', out));
+  ], { ...u, role: u.prep ? 'prep' : u.role || 'mesero' }, (out) => api('/api/admin/users', out));
 }
 
 // ---------- pantallas ----------
@@ -1189,6 +1441,7 @@ const views = {
     return h('div', { class: 'floor' },
       h('div', { class: 'top' },
         h('div', { class: 'wordmark' }, S.bar),
+        h('button', { class: 'icon', 'aria-label': `Preparación, ${S.prepCount} rondas`, onclick: () => go('prep') }, glyph('bell'), S.prepCount > 0 && h('i', { class: 'dot' }, S.prepCount)),
         admin && h('button', { class: 'icon', 'aria-label': 'Administrar', onclick: () => go('admin') }, glyph('gear')),
         h('button', { class: 'icon', 'aria-label': 'Salir', onclick: logout }, glyph('exit'))),
       S.offline && h('div', { class: 'offline' }, 'Sin conexión: puedes seguir tomando pedidos'),
@@ -1202,27 +1455,64 @@ const views = {
         h('button', { class: 'mid', onclick: startEdit }, glyph('move'), 'Editar plano')));
   },
 
+  prep: () => {
+    const making = S.prepTab === 'preparar';
+    const cards = (ready) => S.prep.map((r) => {
+      const items = r.items.filter((i) => inStation(i) && (ready ? isReady(i) && !i.cancelled : !i.ready_at));
+      return { r, items, live: items.filter((i) => !i.cancelled) };
+    }).filter((x) => x.live.length);
+    const todo = cards(false);
+    const ready = cards(true);
+    const list = making ? todo : ready;
+    const next = making ? 'ready' : 'delivered';
+    const tab = (key, label, n) => h('button', { class: S.prepTab === key ? 'on' : '', 'aria-pressed': String(S.prepTab === key), onclick: () => { S.prepTab = key; render(); window.scrollTo(0, 0); } }, label, h('b', { class: 'n' }, n));
+    const sum = groupItems(todo.flatMap((x) => x.live)).sort((a, b) => b.qty - a.qty);
+    return h('div', { class: 'prep' },
+      h('div', { class: 'top' },
+        h('button', { class: 'icon', 'aria-label': 'Ir a las mesas', onclick: () => go('mesas') }, glyph('back')),
+        h('h1', {}, 'Preparación'),
+        h('select', {
+          class: 'station', 'aria-label': 'Qué se prepara aquí',
+          onchange: (e) => { S.station = e.target.value; try { localStorage.setItem('station', S.station); } catch (err) { /* sin espacio */ } render(); },
+        }, [['todo', 'Todo'], ['barra', 'Barra'], ['cocina', 'Cocina']].map(([v, l]) => h('option', { value: v, selected: v === S.station }, l)))),
+      S.offline && h('div', { class: 'offline' }, 'Sin conexión: puede faltar algún pedido'),
+      h('div', { class: 'switch' }, tab('preparar', 'Preparar', todo.length), tab('entregar', 'Entregar', ready.length)),
+      making && todo.length > 1 && h('div', { class: 'sum' }, h('span', {}, 'En total'), sum.map((g) => h('span', {}, h('b', {}, g.qty), ' ' + g.name, g.note && h('small', { class: 'nt' }, g.note)))),
+      list.length ? h('div', { class: 'tickets' }, list.map(({ r, items, live }) => {
+        const late = making && Date.now() - r.created_at > LATE_MIN * 60000;
+        return h('article', { class: 'tk' + (late ? ' late' : '') },
+          h('header', {}, h('b', {}, mesaLabel(r.mesa_name)), h('span', { class: 'when' }, since(r.created_at)),
+            h('small', {}, `Ronda ${r.number}, ${r.by_name}${r.paid ? ', ya pagó' : ''}`)),
+          groupItems(items).map((g) => (g.cancelled
+            ? h('div', { class: 'ritem gone' }, h('b', {}, g.qty), h('span', {}, g.name, h('small', {}, 'Cancelado')))
+            : h('button', { class: 'ritem', 'aria-label': `${making ? 'Listo' : 'Entregado'} ${g.qty} ${g.name}`, onclick: () => mark(g.items, next) },
+              h('b', {}, g.qty), h('span', {}, g.name, g.note && h('small', { class: 'nt' }, g.note)), h('i', { class: 'box' })))),
+          h('button', { class: 'primary mid', onclick: () => mark(live, next) }, glyph('check'), making ? 'Todo listo' : 'Entregado'));
+      })) : h('div', { class: 'empty' }, making ? 'Nada por preparar' : 'Nada por entregar'));
+  },
+
   mesa: () => {
     const ls = lines();
-    const count = ls.reduce((s, l) => s + l.qty, 0);
+    const d = draft();
+    const count = countOf(d);
     const total = ls.reduce((s, l) => s + l.amount_cents, 0);
-    const lineOf = (pid) => {
-      const mine = ls.filter((l) => l.product_id === pid);
-      return mine.length ? { qty: mine.reduce((s, l) => s + l.qty, 0), last: mine[mine.length - 1] } : null;
-    };
+    const act = d.find((l) => l.k === S.act);
+    const left = ((S.order && S.order.rounds) || []).flatMap((r) => r.items).filter((i) => !i.delivered_at).length;
+    const newOf = (pid) => countOf(d.filter((l) => l.p === pid));
+    const sentOf = (pid) => countOf(ls.filter((l) => l.product_id === pid));
     const cats = shownCats();
     const prods = shownProducts();
     const popped = S.lastTap && Date.now() - S.lastTap.at < 250 ? S.lastTap.id : null;
     const waiting = pendingCount();
-    // Cuantos lleva la mesa de cada categoria, para verlo sin entrar a cada una.
-    const inCat = (cid) => ls.reduce((n, l) => {
-      const p = S.catalog.products.find((x) => x.id === l.product_id);
+    // Cuantos van en este pedido de cada categoria, para verlo sin entrar a cada una.
+    const inCat = (cid) => d.reduce((n, l) => {
+      const p = S.catalog.products.find((x) => x.id === l.p);
       return n + (p && p.category_id === cid ? l.qty : 0);
     }, 0);
     return h('div', { class: 'order' },
       h('div', { class: 'order-main' },
         h('div', { class: 'top' },
-          h('button', { class: 'icon', 'aria-label': 'Volver a las mesas', onclick: () => { closeAll(); go('mesas'); } }, glyph('back')),
+          h('button', { class: 'icon', 'aria-label': 'Volver a las mesas', onclick: leaveMesa }, glyph('back')),
           h('h1', {}, mesaLabel(S.mesa.name),
             h('small', {}, S.order ? `${S.order.opened_name}, hace ${since(S.order.opened_at)}` : 'Cuenta nueva')),
           roundItems().length > 0 && h('button', { class: 'again', onclick: roundDialog }, glyph('again'), 'Otra ronda')),
@@ -1230,18 +1520,20 @@ const views = {
           waiting ? `Sin conexión: ${waiting} por enviar` : 'Sin conexión'),
         prods.length
           ? h('div', { class: 'prods' }, prods.map((p) => {
-            const mine = lineOf(p.id);
+            const mine = newOf(p.id);
+            const sent = sentOf(p.id);
             return h('div', { class: 'prod' + (mine ? ' has' : '') + (popped === p.id ? ' pop' : ''), vars: { '--c': catColor(p.category_id) } },
               h('button', { class: 'hit', 'aria-label': `Agregar ${p.name}`, onclick: () => addProduct(p.id) },
                 glyph(p.icon),
                 h('span', { class: 'nm' }, p.name),
-                h('span', { class: 'pr' }, money(p.price_cents)),
+                h('span', { class: 'pr' }, money(p.price_cents), sent > 0 && h('small', {}, `van ${sent}`)),
                 p.stock != null && p.stock <= 5 && h('span', { class: 'left' }, p.stock > 0 ? `Quedan ${p.stock}` : 'Agotado')),
-              mine && h('span', { class: 'badge' }, mine.qty),
-              mine && h('button', { class: 'minus', 'aria-label': `Quitar ${p.name}`, onclick: () => removeOne(mine.last) }, '−'));
+              mine > 0 && h('span', { class: 'badge' }, mine),
+              mine > 0 && h('button', { class: 'minus', 'aria-label': `Quitar ${p.name}`, onclick: () => lessProduct(p.id) }, '−'));
           }))
           : h('div', { class: 'empty' }, 'Todavía no hay productos. El encargado los agrega en Administrar.'),
         h('div', { class: 'dock' },
+          act && notesFor(act.p).length > 0 && h('div', { class: 'notes' }, h('b', {}, `${act.qty} ${act.name}`), h('div', { class: 'chips' }, noteChips(act))),
           h('div', { class: 'cats' }, cats.map((c) => {
             const n = c.id === TOP ? 0 : inCat(c.id);
             return h('button', {
@@ -1250,10 +1542,11 @@ const views = {
               onclick: () => { S.cat = c.id; render(); window.scrollTo(0, 0); },
             }, glyph(c.icon), h('span', {}, c.name), n > 0 && h('i', {}, n));
           })),
-          count > 0 && h('button', { class: 'primary wide bill', onclick: accountSheet },
-            h('span', { class: 'count' }, count),
-            h('span', { class: 'grow' }, 'Ver cuenta'),
-            h('b', {}, money(total))))),
+          (count > 0 || ls.length > 0) && h('div', { class: 'bill' + (count ? ' two' : '') },
+            h('button', { class: 'see', onclick: accountSheet },
+              h('span', {}, 'Cuenta', left > 0 && h('small', {}, `faltan ${left}`)), h('b', {}, money(total))),
+            count > 0 && h('button', { class: 'primary send', onclick: sendDraft },
+              h('span', { class: 'count' }, count), h('span', {}, 'Enviar'))))),
       h('aside', { class: 'side' }, accountBody(null)));
   },
 
@@ -1288,7 +1581,7 @@ const views = {
       personal: () => [
         h('button', { class: 'primary add', onclick: () => editUser({}) }, '+ Persona'),
         d.users.map((u) => item(u.role === 'admin' ? 'key' : 'user', u.name,
-          u.role === 'admin' ? 'Encargado' : 'Mesero', null, !u.active, () => editUser(u))),
+          u.role === 'admin' ? 'Encargado' : u.prep ? 'Prepara' : 'Mesero', null, !u.active, () => editUser(u))),
       ],
       corte: () => {
         const r = A.report;
@@ -1406,7 +1699,7 @@ const views = {
   },
 };
 
-setInterval(() => { if (S.view === 'mesas' && !S.edit && !modals.length && !document.hidden) render(); }, 30000);
+setInterval(() => { if ((S.view === 'mesas' || S.view === 'prep') && !S.edit && !modals.length && !document.hidden) render(); }, 30000);
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => { /* sin copia local */ });
 
