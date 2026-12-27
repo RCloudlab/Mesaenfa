@@ -40,7 +40,8 @@ Variables opcionales: `PORT`, `BARPOS_DATA` (carpeta de datos) y `TRUST_PROXY=1`
 - **Encargado:** además ve **Editar plano** (debajo del mapa: arrastrar mesas, cambiarles número, tamaño y para cuántas personas son, agregar o quitar mesas, paredes y zonas) y los ajustes (productos, categorías, personal, corte, sistema).
 
 - **Pedidos por rondas:** los productos se juntan y salen al tocar **Enviar**. Los comentarios (sin hielo, poco dulce...) se eligen con botones; se cambian en Administrar, Categorías.
-- **Preparación** (la campana): lista de rondas para barra o cocina. Cada producto pasa de Pedido a Listo y a Entregado. En el mapa, el número de la esquina es lo que falta servir; en verde, lo que ya está listo.
+- **Preparación** (la campana): lista de rondas para barra o cocina. Al tocar **Listo** el producto queda entregado y se le avisa a quien lo pidió. En el mapa, el número de la esquina es lo que falta servir.
+- **Avisos:** con la app abierta salen arriba y suenan. Para recibirlos con el teléfono bloqueado hace falta https (Railway), agregar la app a inicio en iPhone (iOS 16.4 o más nuevo) y tocar "Activar avisos".
 - **Puesto "Prepara":** esa persona entra directo a Preparación. Cada categoría o producto dice si va a barra, a cocina o no se prepara.
 - **Otra ronda:** repite la última ronda de la mesa. **Efectivo:** calcula el cambio.
 - El plano inicial sigue el croquis del local (`PLAN` en `server/db.js`) y se aplica una sola vez.
@@ -75,5 +76,6 @@ Todo vive en `barpos.db` dentro del volumen (o `data/` en local). Cada día se g
 - `server/db.js`: tablas, migraciones y datos de ejemplo.
 - `server/auth.js`: teléfonos autorizados, PIN y sesiones.
 - `server/printer.js`: tickets.
+- `server/push.js`: notificaciones al teléfono.
 - `server/backup.js`: respaldo diario.
 - `public/`: la pantalla sin librerías; `icons.js` son los íconos, `fonts/` las letras (licencia OFL) y `sw.js` permite abrir sin señal.

@@ -2,6 +2,7 @@
 const { db, tx, getSettings, setSetting, getSecret, audit } = require('./db');
 const auth = require('./auth');
 const printer = require('./printer');
+const push = require('./push');
 
 const UNDO_MS = 3 * 60 * 1000;      // el mesero puede quitar lo que el mismo agrego en este lapso
 const DAY_CUT_HOUR = 6;             // el "dia" del bar termina a las 6 am
@@ -72,22 +73,31 @@ function pin(v) {
 }
 
 // ---------- tiempo real (SSE) ----------
-const clients = new Set();
+const clients = new Map();   // conexion -> { user, device }
 function broadcast() {
-  for (const res of clients) res.write('data: change\n\n');
+  for (const res of clients.keys()) res.write('data: change\n\n');
+}
+// Aviso para una persona: a sus pantallas abiertas y a sus telefonos, menos al que lo provoco.
+function notify(userId, exceptDevice, message) {
+  for (const [res, who] of clients) {
+    if (who.user === userId && (exceptDevice == null || who.device !== exceptDevice)) res.write(`event: aviso\ndata: ${JSON.stringify(message)}\n\n`);
+  }
+  push.send(userId, exceptDevice, message);
 }
 function sse(req, res) {
-  if (!auth.sessionUser(req)) { res.writeHead(401); res.end(); return; }
+  const me = auth.sessionUser(req);
+  if (!me) { res.writeHead(401); res.end(); return; }
+  const dev = auth.deviceOf(req);
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     Connection: 'keep-alive',
   });
   res.write('retry: 3000\n\n');
-  clients.add(res);
+  clients.set(res, { user: me.id, device: dev ? dev.id : null });
   req.on('close', () => clients.delete(res));
 }
-setInterval(() => { for (const res of clients) res.write(': ping\n\n'); }, 25000).unref();
+setInterval(() => { for (const res of clients.keys()) res.write(': ping\n\n'); }, 25000).unref();
 
 // ---------- consultas compartidas ----------
 function orderView(orderId) {
@@ -228,6 +238,7 @@ route('POST', '/api/login', null, (c) => {
 });
 
 route('POST', '/api/logout', null, (c) => {
+  push.forgetDevice(c.device && c.device.id);
   auth.destroySession(c.req);
   c.addCookie(auth.sessionCookie(c.req, null));
   return { ok: true };
@@ -246,8 +257,7 @@ route('GET', '/api/mesas', 'any', () => ({
   mesas: db.prepare(`
     SELECT m.id, m.name, m.icon, m.shape, m.x, m.y, m.w, m.h, m.seats, o.id AS order_id, o.opened_at,
       (SELECT COALESCE(SUM(price_cents), 0) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL) AS total_cents,
-      (SELECT COUNT(*) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL AND delivered_at IS NULL) AS todo,
-      (SELECT COUNT(*) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL AND delivered_at IS NULL AND ready_at IS NOT NULL) AS ready
+      (SELECT COUNT(*) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL AND delivered_at IS NULL) AS todo
     FROM mesas m LEFT JOIN orders o ON o.mesa_id = m.id AND o.status = 'open'
     WHERE m.active = 1 ORDER BY m.sort, m.id`).all(),
   zones: zones(),
@@ -298,10 +308,10 @@ route('POST', '/api/mesas/:id/rounds', 'any', (c) => addRound(c, text(c.body.uid
 route('POST', '/api/mesas/:id/items', 'any', (c) => addRound(c, text(c.body.uid, 64, 'el identificador'), [c.body]));
 
 // ---------- preparacion ----------
-// Rondas con algo por preparar o por entregar, de la mas vieja a la mas nueva. Incluye mesas que ya pagaron.
+// Rondas con algo por preparar, de la mas vieja a la mas nueva. Incluye mesas que ya pagaron.
 function prepRounds() {
   const items = db.prepare(`
-    SELECT i.id, i.round_id, i.name, i.note, i.station, i.ready_at, i.delivered_at, i.cancelled_at, p.icon,
+    SELECT i.id, i.round_id, i.name, i.note, i.station, i.cancelled_at, p.icon,
            r.number, r.created_at, u.name AS by_name, m.name AS mesa_name, o.status
     FROM rounds r JOIN order_items i ON i.round_id = r.id JOIN orders o ON o.id = r.order_id
     JOIN mesas m ON m.id = o.mesa_id JOIN users u ON u.id = r.created_by JOIN products p ON p.id = i.product_id
@@ -312,26 +322,75 @@ function prepRounds() {
       rounds.set(i.round_id, { id: i.round_id, number: i.number, created_at: i.created_at, by_name: i.by_name, mesa_name: i.mesa_name, paid: i.status === 'paid', items: [] });
     }
     rounds.get(i.round_id).items.push({
-      id: i.id, name: i.name, note: i.note, station: i.station, icon: i.icon, ready_at: i.ready_at, delivered_at: null, cancelled: !!i.cancelled_at,
+      id: i.id, name: i.name, note: i.note, station: i.station, icon: i.icon, cancelled: !!i.cancelled_at,
     });
   }
   return [...rounds.values()].filter((r) => r.items.some((i) => !i.cancelled));
 }
 route('GET', '/api/prep', 'any', () => ({ rounds: prepRounds() }));
 
-// Marca productos como pedido, listo o entregado. Volver atras sirve para deshacer.
+// Marca productos como listos: con eso quedan entregados y se le avisa a quien los pidio.
+// "pending" los regresa a preparacion (para deshacer).
 route('POST', '/api/prep/mark', 'any', (c) => {
   const ids = Array.isArray(c.body.items) ? c.body.items.slice(0, 300).map(id) : [];
-  const now = Date.now();
-  const run = {
-    pending: (i) => db.prepare('UPDATE order_items SET ready_at = NULL, delivered_at = NULL, delivered_by = NULL WHERE id = ? AND cancelled_at IS NULL').run(i),
-    ready: (i) => db.prepare('UPDATE order_items SET ready_at = COALESCE(ready_at, ?), delivered_at = NULL, delivered_by = NULL WHERE id = ? AND cancelled_at IS NULL').run(now, i),
-    delivered: (i) => db.prepare('UPDATE order_items SET ready_at = COALESCE(ready_at, ?), delivered_at = COALESCE(delivered_at, ?), delivered_by = COALESCE(delivered_by, ?) WHERE id = ? AND cancelled_at IS NULL').run(now, now, c.me.id, i),
-  };
   const state = String(c.body.state);
-  if (!ids.length || !Object.hasOwn(run, state)) throw new HttpError(400, 'Dato invalido');
-  tx(() => ids.forEach(run[state]));
-  broadcast();
+  if (!ids.length || !['done', 'pending', 'ready', 'delivered'].includes(state)) throw new HttpError(400, 'Dato invalido');
+  const back = state === 'pending';
+  const now = Date.now();
+  const changed = [];
+  tx(() => {
+    const done = db.prepare('UPDATE order_items SET ready_at = ?, delivered_at = ?, delivered_by = ? WHERE id = ? AND cancelled_at IS NULL AND delivered_at IS NULL');
+    const undo = db.prepare('UPDATE order_items SET ready_at = NULL, delivered_at = NULL, delivered_by = NULL WHERE id = ? AND cancelled_at IS NULL AND delivered_at IS NOT NULL');
+    for (const i of ids) if ((back ? undo.run(i) : done.run(now, now, c.me.id, i)).changes) changed.push(i);
+  });
+  if (changed.length) {
+    broadcast();
+    for (const i of changed) queueNotice(i, back, c.device ? c.device.id : null);
+  }
+  return { ok: true, changed };
+});
+
+// Los avisos esperan un momento: junta en uno solo lo que se marca seguido de la misma ronda
+// y no alcanza a salir si se toca Deshacer.
+const NOTICE_MS = 5500;
+const notices = new Map();   // ronda -> { items, device, timer }
+function queueNotice(itemId, back, device) {
+  const row = db.prepare('SELECT round_id FROM order_items WHERE id = ?').get(itemId);
+  if (!row || !row.round_id) return;
+  const n = notices.get(row.round_id) || { items: new Set() };
+  notices.set(row.round_id, n);
+  if (back) n.items.delete(itemId); else n.items.add(itemId);
+  n.device = device;
+  clearTimeout(n.timer);
+  n.timer = setTimeout(() => { notices.delete(row.round_id); sendNotice(row.round_id, n); }, NOTICE_MS);
+}
+function sendNotice(roundId, n) {
+  if (!n.items.size) return;
+  const r = db.prepare(`SELECT r.created_by, r.number, m.id AS mesa_id, m.name FROM rounds r
+    JOIN orders o ON o.id = r.order_id JOIN mesas m ON m.id = o.mesa_id WHERE r.id = ?`).get(roundId);
+  const items = db.prepare('SELECT id, name, note, delivered_at FROM order_items WHERE round_id = ? AND cancelled_at IS NULL ORDER BY id').all(roundId);
+  const count = new Map();
+  for (const i of items) {
+    if (!n.items.has(i.id) || !i.delivered_at) continue;
+    const label = i.name + (i.note ? ` (${i.note})` : '');
+    count.set(label, (count.get(label) || 0) + 1);
+  }
+  if (!count.size) return;
+  const left = items.filter((i) => !i.delivered_at).length;
+  const mesa = /^\d+$/.test(r.name) ? 'Mesa ' + r.name : r.name;
+  notify(r.created_by, n.device, {
+    round: roundId,
+    mesa: r.mesa_id,
+    title: `${mesa}: ${left ? 'sale una parte' : 'ya está listo'}`,
+    body: [...count].map(([label, qty]) => `${qty} ${label}`).join(', ').slice(0, 600) + (left ? `. Faltan ${left}` : ''),
+  });
+}
+
+route('GET', '/api/push', 'any', () => ({ key: push.publicKey() }));
+route('POST', '/api/push', 'any', (c) => {
+  const k = c.body.keys && typeof c.body.keys === 'object' ? c.body.keys : {};
+  const ok = push.subscribe({ endpoint: String(c.body.endpoint ?? ''), p256dh: String(k.p256dh ?? ''), auth: String(k.auth ?? '') }, c.me.id, c.device ? c.device.id : null);
+  if (!ok) throw new HttpError(400, 'Este teléfono no acepta avisos');
   return { ok: true };
 });
 
@@ -592,6 +651,7 @@ route('POST', '/api/admin/devices/:id/revoke', 'admin', (c) => {
   if (c.device && c.device.id === c.params.id) throw new HttpError(409, 'No puedes quitar el teléfono que estás usando');
   const d = db.prepare('SELECT label FROM devices WHERE id = ?').get(c.params.id);
   if (!d) throw new HttpError(404, 'Ese teléfono ya no está');
+  push.forgetDevice(c.params.id);
   auth.revokeDevice(c.params.id);
   audit(c.me.id, 'telefono_quitado', d.label);
   return { ok: true };

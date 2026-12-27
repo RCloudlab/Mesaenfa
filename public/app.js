@@ -38,9 +38,8 @@ const S = {
   lastTap: null,
   drafts: {},          // pedidos sin enviar, por mesa: [{ k, p, name, price, qty, notes }]
   act: null,           // renglon del pedido al que se le ponen los comentarios
-  prep: [],            // rondas por preparar o entregar
+  prep: [],            // rondas por preparar
   prepCount: 0,
-  prepTab: 'preparar',
   station: 'todo',
   admin: { tab: 'productos', data: null, report: null },
 };
@@ -116,7 +115,7 @@ function toast(msg, label, action) {
   if (action) $toast.append(h('button', { onclick: () => { $toast.className = ''; action(); } }, label));
   $toast.className = 'on' + (action ? ' act' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { $toast.className = ''; }, action ? 6000 : 2200);
+  toastTimer = setTimeout(() => { $toast.className = ''; }, action ? 5000 : 2200);
 }
 
 async function api(path, body) {
@@ -375,6 +374,7 @@ function connectEvents() {
   if (events) events.close();
   events = new EventSource('/api/events');
   events.onopen = () => { refresh(); flush(); };
+  events.addEventListener('aviso', (e) => showNotice(JSON.parse(e.data)));
   events.onmessage = () => {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(refresh, 150);
@@ -437,6 +437,7 @@ async function go(view) {
 
 async function enter() {
   connectEvents();
+  syncPush();
   try { await loadCatalog(); } catch (e) { if (!e.network) toast(e.message); }
   await go(S.me.prep ? 'prep' : 'mesas');
   flush();
@@ -646,7 +647,7 @@ function roundDialog() {
   ]);
 }
 
-// ---------- rondas: pedido, listo, entregado ----------
+// ---------- rondas ----------
 // Junta los iguales (mismo producto y comentario) de una ronda.
 function groupItems(items) {
   const out = new Map();
@@ -659,28 +660,19 @@ function groupItems(items) {
   }
   return [...out.values()];
 }
-const isReady = (i) => !!i.ready_at && !i.delivered_at;
-function stateName(items) {
-  if (items.every((i) => i.delivered_at)) return ['Entregado', 'done'];
-  const left = items.filter((i) => !i.delivered_at);
-  return left.every((i) => i.ready_at) ? ['Listo', 'ready'] : left.some((i) => i.ready_at) ? ['Listo en parte', 'ready'] : ['Pedido', 'asked'];
-}
-
 let marking = false;
-async function mark(items, state) {
+// Marcar como listo es el ultimo paso: ya cuenta como entregado y se avisa a quien lo pidio.
+async function mark(items, by) {
   if (marking) return;
   marking = true;
-  // Como estaba cada uno, para poder deshacer.
-  const before = { pending: [], ready: [], delivered: [] };
-  for (const i of items) before[i.delivered_at ? 'delivered' : i.ready_at ? 'ready' : 'pending'].push(i.id);
   try {
-    await api('/api/prep/mark', { items: items.map((i) => i.id), state });
-    toast({ ready: 'Listo', delivered: 'Entregado', pending: 'Regresó a pedido' }[state], 'Deshacer', async () => {
+    const r = await api('/api/prep/mark', { items: items.map((i) => i.id), state: 'done' });
+    toast(by ? `Listo, se avisa a ${by}` : 'Listo', 'Deshacer', r.changed.length > 0 && (async () => {
       try {
-        for (const s in before) if (before[s].length) await api('/api/prep/mark', { items: before[s], state: s });
+        await api('/api/prep/mark', { items: r.changed, state: 'pending' });
         refresh();
       } catch (e) { toast(e.message); }
-    });
+    }));
     await refresh();
   } catch (e) { toast(e.message); }
   marking = false;
@@ -698,11 +690,10 @@ function mesaRounds() {
     open.length > 0 && h('h3', {}, 'Falta servir'),
     open.map((r) => {
       const left = r.items.filter((i) => !i.delivered_at);
-      const [label, cls] = stateName(r.items);
-      return h('div', { class: 'rnd' }, title(r, h('i', { class: 'st ' + cls }, label)),
-        groupItems(left).map((g) => h('button', { class: 'ritem' + (g.items.every(isReady) ? ' ready' : ''), 'aria-label': 'Entregar ' + g.name, onclick: () => mark(g.items, 'delivered') },
+      return h('div', { class: 'rnd' }, title(r, left.length < r.items.length && h('i', { class: 'st' }, `faltan ${left.length}`)),
+        groupItems(left).map((g) => h('button', { class: 'ritem', 'aria-label': 'Ya se entregó ' + g.name, onclick: () => mark(g.items) },
           h('b', {}, g.qty), h('span', {}, g.name, g.note && h('small', { class: 'nt' }, g.note)), h('i', { class: 'box' }))),
-        h('button', { class: 'mid deliver', onclick: () => mark(left, 'delivered') }, glyph('check'), 'Entregar todo'));
+        h('button', { class: 'mid deliver', onclick: () => mark(left) }, glyph('check'), 'Ya se entregó'));
     }),
     done.length > 0 && h('details', { open: !!S.showDone, ontoggle: (e) => { S.showDone = e.target.open; } },
       h('summary', {}, done.length === 1 ? '1 ronda entregada' : `${done.length} rondas entregadas`),
@@ -710,6 +701,58 @@ function mesaRounds() {
         groupItems(r.items).map((g) => h('div', { class: 'ritem' }, h('b', {}, g.qty), h('span', {}, g.name, g.note && h('small', { class: 'nt' }, g.note))))))),
   ];
 }
+
+// ---------- avisos ----------
+const $avisos = document.getElementById('avisos');
+function goMesa(id) {
+  const t = S.me && !S.edit && S.mesas.find((m) => m.id === id);
+  if (t) { closeAll(); openMesa(t); }
+}
+// Pedido listo, con la app abierta: se queda hasta tocarlo o un minuto.
+function showNotice(d) {
+  const old = $avisos.querySelector(`[data-r="${Number(d.round)}"]`);
+  if (old) old.remove();
+  const el = h('div', { class: 'aviso', 'data-r': Number(d.round) },
+    h('button', { class: 'go', onclick: () => { el.remove(); goMesa(d.mesa); } }, glyph('bell'), h('span', {}, h('b', {}, d.title), h('small', {}, d.body))),
+    h('button', { class: 'icon', 'aria-label': 'Cerrar aviso', onclick: () => el.remove() }, glyph('close')));
+  $avisos.append(el);
+  while ($avisos.children.length > 4) $avisos.firstChild.remove();
+  setTimeout(() => el.remove(), 60000);
+  beep();
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+}
+
+// Notificaciones con el telefono bloqueado: piden https y, en iPhone, la app agregada a inicio.
+const isIOS = /iPhone|iPad/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isInstalled = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const canPush = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+async function syncPush(ask) {
+  if (!canPush()) return;
+  try {
+    if (ask && await Notification.requestPermission() !== 'granted') { toast('Los avisos quedaron apagados'); render(); return; }
+    if (Notification.permission !== 'granted') return;
+    const reg = await navigator.serviceWorker.ready;
+    const { key } = await api('/api/push');
+    const bytes = Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+    let sub = await reg.pushManager.getSubscription();
+    // Si la llave del servidor cambio (otra instalacion), la suscripcion anterior ya no sirve.
+    const same = sub && sub.options.applicationServerKey && new Uint8Array(sub.options.applicationServerKey).join() === bytes.join();
+    if (sub && !same) { await sub.unsubscribe(); sub = null; }
+    sub = sub || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes });
+    await api('/api/push', sub.toJSON());
+    if (ask) { toast('Avisos activados'); render(); }
+  } catch (e) { if (ask) toast('No se pudieron activar los avisos'); }
+}
+function pushBar() {
+  if (canPush() && Notification.permission === 'default') {
+    return h('button', { class: 'pushbar', onclick: () => syncPush(true) }, glyph('bell'), h('span', {}, 'Activar avisos de pedido listo'));
+  }
+  if (isIOS && !isInstalled() && window.isSecureContext) {
+    return h('div', { class: 'pushbar' }, glyph('bell'), h('span', {}, 'Para recibir avisos: Compartir, Agregar a inicio'));
+  }
+  return null;
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.mesa) goMesa(e.data.mesa); });
 
 // ---------- preparacion ----------
 let audio;
@@ -746,7 +789,7 @@ async function keepAwake() {
 const inStation = (i) => S.station === 'todo' || i.station === S.station;
 async function loadPrep() {
   S.prep = (await api('/api/prep')).rounds;
-  const mine = S.prep.filter((r) => r.items.some((i) => inStation(i) && !i.ready_at && !i.cancelled)).map((r) => r.id);
+  const mine = S.prep.filter((r) => r.items.some((i) => inStation(i) && !i.cancelled)).map((r) => r.id);
   // S.prepSeen es la ronda mas nueva que ya se vio: solo suena con lo que llega despues.
   const newest = Math.max(0, ...S.prep.map((r) => r.id));
   if (S.prepSeen != null && mine.some((id) => id > S.prepSeen)) beep();
@@ -949,11 +992,11 @@ function mesaButton(t, cls) {
   const busy = !!t.order_id;
   return h('button', {
     class: cls + (busy ? ' busy' : ''),
-    'aria-label': mesaLabel(t.name) + (busy ? ', ocupada, ' + money(t.total_cents) : ', libre') + (t.todo ? `, faltan ${t.todo} por servir, ${t.ready} listos` : '') + (S.drafts[t.id] ? ', pedido sin enviar' : '') + (t.seats ? `, ${t.seats} personas` : ''),
+    'aria-label': mesaLabel(t.name) + (busy ? ', ocupada, ' + money(t.total_cents) : ', libre') + (t.todo ? `, faltan ${t.todo} por servir` : '') + (S.drafts[t.id] ? ', pedido sin enviar' : '') + (t.seats ? `, ${t.seats} personas` : ''),
     onclick: () => openMesa(t),
   }, mesaFace(t),
   S.drafts[t.id] ? h('span', { class: 'todo unsent' }, '!')
-    : t.todo > 0 && h('span', { class: 'todo' + (t.ready > 0 ? ' ready' : '') }, t.ready > 0 ? glyph('check') : null, t.ready || t.todo),
+    : t.todo > 0 && h('span', { class: 'todo' }, t.todo),
   cls === 'card' && busy && t.seats > 0 && h('span', { class: 'cap corner' }, glyph('user'), t.seats));
 }
 function mesaClass(t) {
@@ -1449,6 +1492,7 @@ const views = {
         h('span', { class: 'grow' }, S.me.name),
         h('span', {}, h('b', {}, busy.length), ` de ${S.mesas.length} ocupadas`),
         open > 0 && h('span', { class: 'hot' }, h('b', {}, money(open)))),
+      pushBar(),
       h('div', { class: 'switch' }, tab('mapa', 'Mapa', 'plan'), tab('tarjetas', 'Tarjetas', 'grid')),
       S.floorView === 'tarjetas' ? floorCards() : h('div', { class: 'map-wrap' }, floorMap()),
       admin && S.floorView === 'mapa' && h('div', { class: 'edit-link' },
@@ -1456,39 +1500,32 @@ const views = {
   },
 
   prep: () => {
-    const making = S.prepTab === 'preparar';
-    const cards = (ready) => S.prep.map((r) => {
-      const items = r.items.filter((i) => inStation(i) && (ready ? isReady(i) && !i.cancelled : !i.ready_at));
+    const list = S.prep.map((r) => {
+      const items = r.items.filter(inStation);
       return { r, items, live: items.filter((i) => !i.cancelled) };
     }).filter((x) => x.live.length);
-    const todo = cards(false);
-    const ready = cards(true);
-    const list = making ? todo : ready;
-    const next = making ? 'ready' : 'delivered';
-    const tab = (key, label, n) => h('button', { class: S.prepTab === key ? 'on' : '', 'aria-pressed': String(S.prepTab === key), onclick: () => { S.prepTab = key; render(); window.scrollTo(0, 0); } }, label, h('b', { class: 'n' }, n));
-    const sum = groupItems(todo.flatMap((x) => x.live)).sort((a, b) => b.qty - a.qty);
+    const sum = groupItems(list.flatMap((x) => x.live)).sort((a, b) => b.qty - a.qty);
     return h('div', { class: 'prep' },
       h('div', { class: 'top' },
         h('button', { class: 'icon', 'aria-label': 'Ir a las mesas', onclick: () => go('mesas') }, glyph('back')),
-        h('h1', {}, 'Preparación'),
+        h('h1', {}, 'Preparación', h('small', {}, list.length === 1 ? '1 ronda' : `${list.length} rondas`)),
         h('select', {
           class: 'station', 'aria-label': 'Qué se prepara aquí',
           onchange: (e) => { S.station = e.target.value; try { localStorage.setItem('station', S.station); } catch (err) { /* sin espacio */ } render(); },
         }, [['todo', 'Todo'], ['barra', 'Barra'], ['cocina', 'Cocina']].map(([v, l]) => h('option', { value: v, selected: v === S.station }, l)))),
       S.offline && h('div', { class: 'offline' }, 'Sin conexión: puede faltar algún pedido'),
-      h('div', { class: 'switch' }, tab('preparar', 'Preparar', todo.length), tab('entregar', 'Entregar', ready.length)),
-      making && todo.length > 1 && h('div', { class: 'sum' }, h('span', {}, 'En total'), sum.map((g) => h('span', {}, h('b', {}, g.qty), ' ' + g.name, g.note && h('small', { class: 'nt' }, g.note)))),
+      list.length > 1 && h('div', { class: 'sum' }, h('span', {}, 'En total'), sum.map((g) => h('span', {}, h('b', {}, g.qty), ' ' + g.name, g.note && h('small', { class: 'nt' }, g.note)))),
       list.length ? h('div', { class: 'tickets' }, list.map(({ r, items, live }) => {
-        const late = making && Date.now() - r.created_at > LATE_MIN * 60000;
+        const late = Date.now() - r.created_at > LATE_MIN * 60000;
         return h('article', { class: 'tk' + (late ? ' late' : '') },
           h('header', {}, h('b', {}, mesaLabel(r.mesa_name)), h('span', { class: 'when' }, since(r.created_at)),
             h('small', {}, `Ronda ${r.number}, ${r.by_name}${r.paid ? ', ya pagó' : ''}`)),
           groupItems(items).map((g) => (g.cancelled
             ? h('div', { class: 'ritem gone' }, h('b', {}, g.qty), h('span', {}, g.name, h('small', {}, 'Cancelado')))
-            : h('button', { class: 'ritem', 'aria-label': `${making ? 'Listo' : 'Entregado'} ${g.qty} ${g.name}`, onclick: () => mark(g.items, next) },
+            : h('button', { class: 'ritem', 'aria-label': `Listo ${g.qty} ${g.name}`, onclick: () => mark(g.items, r.by_name) },
               h('b', {}, g.qty), h('span', {}, g.name, g.note && h('small', { class: 'nt' }, g.note)), h('i', { class: 'box' })))),
-          h('button', { class: 'primary mid', onclick: () => mark(live, next) }, glyph('check'), making ? 'Todo listo' : 'Entregado'));
-      })) : h('div', { class: 'empty' }, making ? 'Nada por preparar' : 'Nada por entregar'));
+          h('button', { class: 'primary mid', onclick: () => mark(live, r.by_name) }, glyph('check'), 'Todo listo'));
+      })) : h('div', { class: 'empty' }, 'Nada por preparar'));
   },
 
   mesa: () => {

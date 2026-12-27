@@ -115,6 +115,17 @@ CREATE INDEX IF NOT EXISTS rounds_order ON rounds(order_id);
 CREATE INDEX IF NOT EXISTS rounds_at ON rounds(created_at);
 `);
 
+// Telefonos que aceptaron recibir avisos (ver push.js).
+db.exec(`
+CREATE TABLE IF NOT EXISTS push_subs (
+  endpoint TEXT PRIMARY KEY,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  device_id INTEGER
+);
+`);
+
 // Migraciones: columnas agregadas despues de la primera version.
 function addColumn(table, column, def) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -141,6 +152,8 @@ addColumn('order_items', 'ready_at', 'INTEGER');
 addColumn('order_items', 'delivered_at', 'INTEGER');
 addColumn('order_items', 'delivered_by', 'INTEGER');
 db.exec('CREATE INDEX IF NOT EXISTS items_round ON order_items(round_id)');
+// Antes habia un paso intermedio "por entregar"; ahora lo que esta listo ya cuenta como entregado.
+db.exec('UPDATE order_items SET delivered_at = ready_at WHERE delivered_at IS NULL AND ready_at IS NOT NULL');
 const newSeats = addColumn('mesas', 'seats', 'INTEGER NOT NULL DEFAULT 4');   // para cuantas personas
 addColumn('orders', 'received_cents', 'INTEGER');
 
