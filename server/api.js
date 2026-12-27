@@ -1,5 +1,5 @@
 // API del punto de venta. Todo el dinero se maneja en centavos (enteros).
-const { db, tx, getSettings, setSetting, getSecret, audit } = require('./db');
+const { db, tx, getSettings, setSetting, getSecret, audit, NO_VOLUME } = require('./db');
 const auth = require('./auth');
 const printer = require('./printer');
 const push = require('./push');
@@ -170,6 +170,7 @@ route('GET', '/api/state', null, (c) => {
   return {
     setup: userCount() === 0,
     needs_setup_code: !!SETUP_CODE,
+    no_volume: NO_VOLUME,
     device: !auth.deviceRequired() || !!c.device,
     me: c.me,
     bar_name: s.bar_name,
@@ -181,6 +182,7 @@ route('GET', '/api/state', null, (c) => {
 route('POST', '/api/setup', null, (c) => {
   const left = auth.lockRemaining(c.ip);
   if (left) throw new HttpError(429, `Demasiados intentos. Espera ${left} s`);
+  if (NO_VOLUME) throw new HttpError(503, 'Falta agregar el Volume en Railway: sin él se borraría todo');
   // En la nube cualquiera puede abrir la direccion: el alta exige el codigo SETUP_CODE del servidor.
   if (auth.BEHIND_PROXY && !SETUP_CODE) throw new HttpError(403, 'Falta definir SETUP_CODE en el servidor');
   if (SETUP_CODE && !auth.safeEqualText(c.body.setup_code ?? '', SETUP_CODE)) {

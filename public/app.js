@@ -469,6 +469,7 @@ async function start() {
   S.bar = st.bar_name;
   S.accent = st.accent;
   S.setupCode = st.needs_setup_code;
+  S.noVolume = !!st.no_volume;
   applyTheme();
   if (st.setup) { S.me = null; show('setup'); return; }
   if (!st.device) { S.me = null; show('device'); return; }
@@ -1408,7 +1409,8 @@ const views = {
     const msg = h('div', { class: 'msg' });
     return h('div', { class: 'center' },
       h('div', { class: 'wordmark' }, 'Mesaenfa'),
-      h('h1', {}, 'Primera vez'),
+      h('h1', {}, S.noVolume ? 'Falta guardar los datos' : 'Primera vez'),
+      S.noVolume ? h('p', {}, 'En Railway: clic derecho en el servicio, Attach volume, ruta /data. Luego vuelve a abrir esta página.') :
       h('div', { class: 'form' },
         S.setupCode && [h('label', {}, 'Código de instalación'), code],
         h('label', {}, 'Nombre del bar'), bar,
@@ -1488,6 +1490,7 @@ const views = {
         admin && h('button', { class: 'icon', 'aria-label': 'Administrar', onclick: () => go('admin') }, glyph('gear')),
         h('button', { class: 'icon', 'aria-label': 'Salir', onclick: logout }, glyph('exit'))),
       S.offline && h('div', { class: 'offline' }, 'Sin conexión: puedes seguir tomando pedidos'),
+      admin && S.noVolume && h('div', { class: 'offline' }, 'Falta el Volume en Railway: los datos se borran al actualizar'),
       h('div', { class: 'strip' },
         h('span', { class: 'grow' }, S.me.name),
         h('span', {}, h('b', {}, busy.length), ` de ${S.mesas.length} ocupadas`),

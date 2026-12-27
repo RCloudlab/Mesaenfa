@@ -1,6 +1,6 @@
 // Guarda la pantalla en el telefono para que abra aunque no haya internet.
 // Siempre intenta primero la red (para tener la version nueva) y si falla usa la copia.
-const CACHE = 'mesaenfa-v9';
+const CACHE = 'mesaenfa-v10';
 const SHELL = ['/', '/style.css', '/icons.js', '/app.js', '/icon.png',
   '/fonts/pirata-one.woff2', '/fonts/barlow-500.woff2', '/fonts/barlow-700.woff2'];
 

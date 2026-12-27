@@ -5,6 +5,9 @@ const fs = require('fs');
 
 // En Railway los datos viven en el volumen (RAILWAY_VOLUME_MOUNT_PATH); en local, en data/.
 const DATA_DIR = process.env.BARPOS_DATA || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, '..', 'data');
+// En Railway sin volumen el disco se borra en cada despliegue: se avisa y no se permite el alta.
+const NO_VOLUME = !!process.env.RAILWAY_ENVIRONMENT && !process.env.RAILWAY_VOLUME_MOUNT_PATH && !process.env.BARPOS_DATA;
+if (NO_VOLUME) console.error('FALTA EL VOLUMEN: los datos se borran en cada despliegue. En Railway: clic derecho en el servicio, Attach volume, ruta /data');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const db = new DatabaseSync(path.join(DATA_DIR, 'barpos.db'));
@@ -328,4 +331,4 @@ db.prepare("SELECT id FROM categories WHERE color = '' ORDER BY sort, id").all()
   db.prepare('UPDATE categories SET color = ? WHERE id = ?').run(CAT_COLORS[i % CAT_COLORS.length], c.id);
 });
 
-module.exports = { db, tx, getSettings, setSetting, getSecret, audit, DATA_DIR };
+module.exports = { db, tx, getSettings, setSetting, getSecret, audit, DATA_DIR, NO_VOLUME };
