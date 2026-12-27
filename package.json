@@ -1,0 +1,13 @@
+{
+  "name": "mesaenfa",
+  "version": "0.1.0",
+  "description": "Mesaenfa: punto de venta para bares, con mapa de mesas, comanda, cobro y ticket",
+  "private": true,
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}
