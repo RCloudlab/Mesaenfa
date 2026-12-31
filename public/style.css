@@ -208,7 +208,30 @@ label { display: block; color: var(--muted); font-size: 17px; margin: 14px 0 5px
 .edit-link { padding: 12px 10px calc(16px + env(safe-area-inset-bottom)); }
 .edit-link button { width: 100%; }
 
+/* zonas de mesas: color en el piso, en el numero y en la leyenda */
+.area { position: absolute; inset: 0; opacity: .2; pointer-events: none; }
+.area i { position: absolute; left: calc(var(--x) * 1%); top: calc(var(--y) * 1%); width: calc(var(--w) * 1%); height: calc(var(--h) * 1%); background: var(--z); }
+.mesa .nm, .card .nm { color: var(--z); }
+.mesa.busy .nm, .card.busy .nm { color: inherit; }
+.ago.who { max-width: 94%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 700; }
+.legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 20px; padding: 0 10px 10px; }
+.legend span { display: flex; align-items: center; gap: 8px; color: var(--z); font-weight: 700; }
+.legend i { width: 14px; height: 14px; background: var(--z); }
+.groups h3 { margin: 4px 10px 8px; font-size: 24px; color: var(--z, var(--muted)); }
+.groups .cards { padding-bottom: 16px; }
+
 /* editar el plano */
+.plans { padding: 6px 10px 10px; }
+.plans small { margin-left: 7px; font-size: 15px; font-weight: 500; }
+.tools h3 { margin: 16px 0 -2px; font-size: 21px; }
+.zoned { border: 1px solid var(--z); color: var(--z); }
+.zoned.on { background: var(--z); color: var(--ink); font-weight: 700; }
+.arearow { display: grid; grid-template-columns: 48px minmax(0, 1fr) auto 44px; gap: 6px; align-items: center; }
+.arearow button { padding: 0 10px; }
+.arearow .tint { min-height: 48px; background: var(--z); border: 10px solid var(--bg); }
+.days { display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px; }
+.days button { padding: 0; font-weight: 700; }
+.days button.on { background: var(--text); color: var(--ink); }
 .edit-body { padding-top: 6px; }
 .map.editing {
   touch-action: none;
@@ -336,6 +359,9 @@ label { display: block; color: var(--muted); font-size: 17px; margin: 14px 0 5px
 .bill .send { justify-content: flex-start; padding-left: 10px; font-size: 25px; }
 .bill .count { min-width: 40px; height: 40px; padding: 0 8px; border-radius: 2px; background: var(--ink); color: var(--accent); line-height: 40px; text-align: center; }
 
+button.name { display: flex; align-items: center; gap: 10px; margin: 0 10px 4px; min-height: 44px; padding: 6px 12px; border: 1px solid var(--line); background: var(--card); font-size: 21px; font-weight: 700; text-align: left; }
+button.name.none { border-style: dashed; color: var(--muted); font-weight: 500; }
+
 /* comentarios rapidos */
 .notes { padding: 2px 0 10px; }
 .notes > b { display: block; margin-bottom: 7px; font-size: 20px; line-height: 1; }
@@ -401,6 +427,8 @@ summary { min-height: 44px; padding: 10px 0; color: var(--muted); cursor: pointe
 .tk.late header { background: var(--accent); color: var(--ink); }
 .tk.late header small { color: var(--ink); }
 
+.tk header i { display: block; margin-top: 4px; font-style: normal; font-size: 22px; }
+
 /* cuenta */
 .lines { margin: 2px 0 10px; }
 .line { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
@@ -437,6 +465,10 @@ summary { min-height: 44px; padding: 10px 0; color: var(--muted); cursor: pointe
 .bills button.on { background: var(--text); color: var(--ink); }
 .change { display: flex; justify-content: space-between; align-items: baseline; margin-top: 16px; font-size: 24px; }
 .change b { font-size: 40px; line-height: 1; }
+.parts .stat { padding: 2px 0; font-size: 22px; }
+.parts .stat span { flex: 1; }
+.sheet .change + label { margin-top: 10px; }
+.sheet .note { margin: 6px 0 12px; font-size: 17px; }
 .paid { text-align: center; padding: 14px 0 20px; }
 .paid > .g { font-size: 58px; color: var(--accent); }
 .paid h2 { font-size: 30px; margin: 6px 0 2px; }

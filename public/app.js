@@ -17,6 +17,9 @@ const ZONES = [['Entrada', 20, 8], ['Barra', 30, 10], ['Baños', 18, 10], ['Esce
   ['Billar', 22, 12], ['Terraza', 26, 16], ['VIP', 22, 18], ['Cocina', 20, 10], ['Caja', 14, 8], ['Bodega', 18, 10],
   ['Escaleras', 20, 8], ['Fumadores', 24, 10], ['Planta', 8, 8], ['', 30, 2]];
 const STATIONS = [['barra', 'Barra'], ['cocina', 'Cocina'], ['no', 'No se prepara']];
+// Dias de la semana como los da Date.getDay(), empezando en lunes.
+const DAYS = [[1, 'L', 'lunes'], [2, 'M', 'martes'], [3, 'M', 'miércoles'], [4, 'J', 'jueves'], [5, 'V', 'viernes'], [6, 'S', 'sábado'], [0, 'D', 'domingo']];
+const AREA_COLORS = ['#4cc9f0', '#ffb020', '#7bd88f', '#b98bff', '#ff5d8f', '#e8ddd3'];
 const LATE_MIN = 10;   // minutos para marcar una ronda como atrasada
 const TOP = 'top';   // categoria especial: lo que mas se vende
 
@@ -28,15 +31,18 @@ const S = {
   setupCode: false,
   mesas: [],
   zones: [],
+  areas: [],           // zonas de mesas: { name, color }
   floorView: 'mapa',   // como se eligen las mesas: 'mapa' o 'tarjetas'
   catalog: { categories: [], products: [] },
   mesa: null,
   order: null,
   cat: null,
   offline: false,
-  edit: null,          // plano en edicion: { mesas, zones, sel, undo }
+  edit: null,          // plantilla en edicion (ver startEdit)
   lastTap: null,
   drafts: {},          // pedidos sin enviar, por mesa: [{ k, p, name, price, qty, notes }]
+  names: {},           // a nombre de quien, por mesa, mientras no se envia el primer pedido
+  parts: null,         // pagos anotados de la cuenta que se esta cobrando: { id, list }
   act: null,           // renglon del pedido al que se le ponen los comentarios
   prep: [],            // rondas por preparar
   prepCount: 0,
@@ -47,6 +53,7 @@ const S = {
 try { S.floorView = localStorage.getItem('floorView') === 'tarjetas' ? 'tarjetas' : 'mapa'; } catch (e) { /* sin permiso */ }
 try { S.station = localStorage.getItem('station') || 'todo'; } catch (e) { /* sin permiso */ }
 try { S.drafts = JSON.parse(localStorage.getItem('drafts') || '{}'); } catch (e) { S.drafts = {}; }
+try { S.names = JSON.parse(localStorage.getItem('names') || '{}'); } catch (e) { S.names = {}; }
 
 // ---------- utilidades ----------
 function h(tag, attrs, ...kids) {
@@ -91,10 +98,11 @@ function uid() {
   return Array.from(a, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-// "3" se lee "Mesa 3"; "Barra" o "VIP" se quedan igual.
-function mesaLabel(name) {
-  return /^\d+$/.test(name) ? 'Mesa ' + name : name;
+// "3" se lee "Techo 3" o, sin zona, "Mesa 3"; "Barra" o "VIP" se quedan igual.
+function mesaLabel(name, area) {
+  return /^\d+$/.test(name) ? (area || 'Mesa') + ' ' + name : name;
 }
+const labelOf = (t) => mesaLabel(t.name, t.area);
 
 function since(ms) {
   const min = Math.max(0, Math.floor((Date.now() - ms) / 60000));
@@ -151,7 +159,7 @@ async function api(path, body) {
 // Copia en el telefono de lo ultimo que se vio, para seguir tomando pedidos sin internet.
 function saveBoot() {
   try {
-    localStorage.setItem('boot', JSON.stringify({ me: S.me, bar: S.bar, accent: S.accent, catalog: S.catalog, mesas: S.mesas, zones: S.zones }));
+    localStorage.setItem('boot', JSON.stringify({ me: S.me, bar: S.bar, accent: S.accent, catalog: S.catalog, mesas: S.mesas, zones: S.zones, areas: S.areas }));
   } catch (e) { /* sin espacio */ }
 }
 function readBoot() {
@@ -264,7 +272,7 @@ async function flush() {
   while (queue.length) {
     const it = queue[0];
     try {
-      const r = await api(`/api/mesas/${it.t}/rounds`, { uid: it.u, items: it.items.map((i) => ({ product_id: i.p, uid: i.u, note: i.n })) });
+      const r = await api(`/api/mesas/${it.t}/rounds`, { uid: it.u, customer: it.c, items: it.items.map((i) => ({ product_id: i.p, uid: i.u, note: i.n })) });
       queue.shift();
       saveQueue();
       if (S.mesa && S.mesa.id === it.t) S.order = r.order;
@@ -282,6 +290,7 @@ async function flush() {
       saveQueue();
       // No se pierde nada: lo que no entro regresa a "sin enviar".
       S.drafts[it.t] = [...it.lines, ...(S.drafts[it.t] || [])];
+      if (it.c && !S.names[it.t]) S.names[it.t] = it.c;
       saveDrafts();
       toast('No se envió: ' + e.message);
       repaint();
@@ -349,6 +358,7 @@ async function loadMesas() {
   const r = await api('/api/mesas');
   S.mesas = r.mesas;
   S.zones = r.zones;
+  S.areas = r.areas || [];
   S.prepCount = r.prep;
   saveBoot();
 }
@@ -453,7 +463,7 @@ async function start() {
       const b = e.network ? readBoot() : null;
       if (b && b.me) {
         // Arranque sin internet con la copia guardada.
-        Object.assign(S, { me: b.me, bar: b.bar, accent: b.accent, catalog: b.catalog, mesas: b.mesas, zones: b.zones || [] });
+        Object.assign(S, { me: b.me, bar: b.bar, accent: b.accent, catalog: b.catalog, mesas: b.mesas, zones: b.zones || [], areas: b.areas || [] });
         pickCat();
         applyTheme();
         S.offline = true;
@@ -498,7 +508,7 @@ async function logout() {
 // ---------- acciones de la comanda ----------
 function saveDrafts() {
   for (const t in S.drafts) if (!S.drafts[t].length) delete S.drafts[t];
-  try { localStorage.setItem('drafts', JSON.stringify(S.drafts)); } catch (e) { /* sin espacio */ }
+  try { localStorage.setItem('drafts', JSON.stringify(S.drafts)); localStorage.setItem('names', JSON.stringify(S.names)); } catch (e) { /* sin espacio */ }
 }
 function draft() {
   return S.drafts[S.mesa.id] || [];
@@ -563,11 +573,40 @@ function noteChips(l) {
 function sendRound(mesaId, list) {
   const items = list.flatMap((l) => Array.from({ length: l.qty }, () => ({ p: l.p, u: uid(), n: l.notes.join(', ') })));
   if (items.length > 200) { toast('Son demasiados, envíalo en partes'); return false; }
-  queue.push({ t: mesaId, u: uid(), items, lines: list });
+  queue.push({ t: mesaId, u: uid(), c: S.names[mesaId] || '', items, lines: list });
+  delete S.names[mesaId];
+  saveDrafts();
   saveQueue();
   flush();
   return true;
 }
+// ---------- a nombre de quien esta la cuenta ----------
+function customerHere() {
+  if (S.order) return S.order.customer || '';
+  const sent = queue.find((q) => q.t === S.mesa.id && q.c);
+  return S.names[S.mesa.id] || (sent && sent.c) || '';
+}
+function askName() {
+  const input = h('input', { maxLength: 30, autocomplete: 'off', value: customerHere(), placeholder: 'Nombre', 'aria-label': 'Nombre' });
+  const save = async (m) => {
+    const name = input.value.trim();
+    if (!S.order && pendingHere()) { toast('Espera a que se envíe el pedido'); return; }
+    try {
+      if (S.order) S.order = (await api(`/api/orders/${S.order.id}/customer`, { customer: name })).order;
+      else { S.names[S.mesa.id] = name; saveDrafts(); }
+      m.close();
+      render();
+    } catch (e) { toast(e.message); }
+  };
+  const m = openModal(() => [
+    head('¿A nombre de quién?', () => m.close()),
+    input,
+    h('button', { class: 'primary add', onclick: () => save(m) }, 'Guardar'),
+  ]);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(m); });
+  input.focus();
+}
+
 function sendDraft() {
   const n = countOf(draft());
   if (!n || !sendRound(S.mesa.id, draft())) return;
@@ -852,62 +891,100 @@ function payDialog() {
   const orderId = S.order.id;
   const total = S.order.total_cents;
   const mesa = S.mesa;
+  const customer = S.order.customer;
   const missing = groupItems((S.order.rounds || []).flatMap((r) => r.items).filter((i) => !i.delivered_at).map((i) => ({ ...i, note: '' })));
-  let step = 'method';
-  let received = total;
+  // Pago dividido: lo anotado se conserva aunque se cierre la ventana, hasta cobrar.
+  if (!S.parts || S.parts.id !== orderId) S.parts = { id: orderId, list: [] };
+  const parts = S.parts.list;
+  const left = () => total - parts.reduce((n, p) => n + p.amount_cents, 0);
+  if (left() < 0) parts.length = 0;   // la cuenta bajo: se anota de nuevo
+  let split = parts.length > 0;
+  let cash = 0;        // lo que se cobra en efectivo; 0 = se esta escogiendo la forma de pago
+  let received = 0;
   let busy = false;
-  const pay = async (m, method) => {
+  const pay = async (m, list) => {
     if (busy) return;
     busy = true;
     try {
-      await api(`/api/orders/${orderId}/pay`, {
-        method, total_cents: total, received_cents: method === 'Efectivo' ? received : null,
-      });
+      await api(`/api/orders/${orderId}/pay`, { total_cents: total, ...(list.length === 1 ? list[0] : { payments: list }) });
       closeAll();
       S.order = null;
+      S.parts = null;
       await go('mesas');
-      paidDialog(orderId, mesa, total, method, method === 'Efectivo' ? received - total : 0);
+      paidDialog(orderId, mesa, total, list);
     } catch (e) {
       toast(e.network ? 'Sin conexión: revisa si la mesa ya quedó cobrada' : e.message);
       if (e.status === 409) { m.close(); refresh(); }
     }
     busy = false;
   };
+  const take = (m, method, amount) => {
+    const p = { method, amount_cents: amount, received_cents: method === 'Efectivo' ? received : null };
+    if (!split) { pay(m, [p]); return; }
+    parts.push(p);
+    cash = 0;
+    paint(m);
+  };
+  const askCash = (m, amount) => { cash = amount; received = amount; paint(m); };
+  const cents = (input) => Math.round(Number(input.value.replace(/[^0-9.]/g, '')) * 100) || 0;
+
   openModal((m) => {
-    const title = [head('Cobrar ' + mesaLabel(mesa.name), () => m.close()), h('div', { class: 'due' }, money(total)),
-      missing.length > 0 && h('p', { class: 'missing' }, 'Falta servir: ' + missing.map((g) => `${g.qty} ${g.name}`).join(', '))];
-    if (step === 'method') {
-      return [title, h('div', { class: 'methods' }, METHODS.map(([name, ico]) => h('button', {
-        onclick: () => { if (name === 'Efectivo') { step = 'cash'; paint(m); } else pay(m, name); },
-      }, glyph(ico), name)))];
-    }
-    const change = h('b');
-    const done = h('button', { class: 'primary wide mid', onclick: () => pay(m, 'Efectivo') }, glyph('check'), 'Cobrar');
-    const input = h('input', { inputMode: 'decimal', maxLength: 9, placeholder: 'Otra cantidad', autocomplete: 'off', 'aria-label': 'Otra cantidad' });
-    const opts = [[total, 'Exacto'], ...billOptions(total).map((v) => [v, money(v)])];
-    const buttons = opts.map(([v, label]) => h('button', { onclick: () => { received = v; input.value = ''; update(); } }, label));
-    const update = () => {
-      const ok = received >= total;
-      change.textContent = ok ? money(received - total) : 'Falta ' + money(total - received);
-      done.disabled = !ok;
-      buttons.forEach((b, i) => { b.className = opts[i][0] === received ? 'on' : ''; });
-    };
-    input.addEventListener('input', () => {
-      received = input.value.trim() ? Math.round(Number(input.value.replace(/[^0-9.]/g, '')) * 100) || 0 : total;
+    const title = [head(`Cobrar ${labelOf(mesa)}${customer ? ', ' + customer : ''}`, () => m.close()), h('div', { class: 'due' }, money(cash || total)),
+      !cash && missing.length > 0 && h('p', { class: 'missing' }, 'Falta servir: ' + missing.map((g) => `${g.qty} ${g.name}`).join(', '))];
+    const methods = (pick) => h('div', { class: 'methods' }, METHODS.map(([name, ico]) => h('button', { onclick: () => pick(name) }, glyph(ico), name)));
+
+    if (cash) {
+      const change = h('b');
+      const done = h('button', { class: 'primary wide mid', onclick: () => take(m, 'Efectivo', cash) }, glyph('check'), split ? 'Agregar' : 'Cobrar');
+      const input = h('input', { inputMode: 'decimal', maxLength: 9, placeholder: 'Otra cantidad', autocomplete: 'off', 'aria-label': 'Otra cantidad' });
+      const opts = [[cash, 'Exacto'], ...billOptions(cash).map((v) => [v, money(v)])];
+      const buttons = opts.map(([v, label]) => h('button', { onclick: () => { received = v; input.value = ''; update(); } }, label));
+      const update = () => {
+        const ok = received >= cash;
+        change.textContent = ok ? money(received - cash) : 'Falta ' + money(cash - received);
+        done.disabled = !ok;
+        buttons.forEach((b, i) => { b.className = opts[i][0] === received ? 'on' : ''; });
+      };
+      input.addEventListener('input', () => { received = input.value.trim() ? cents(input) : cash; update(); });
       update();
-    });
-    update();
-    return [title, h('label', {}, '¿Con cuánto paga?'), h('div', { class: 'bills' }, buttons), input,
-      h('div', { class: 'change' }, h('span', {}, 'Cambio'), change), done];
+      return [title, h('label', {}, '¿Con cuánto paga?'), h('div', { class: 'bills' }, buttons), input,
+        h('div', { class: 'change' }, h('span', {}, 'Cambio'), change), done,
+        h('button', { class: 'add', onclick: () => { cash = 0; paint(m); } }, 'Regresar')];
+    }
+
+    if (!split) {
+      return [title, methods((name) => (name === 'Efectivo' && total > 0 ? askCash(m, total) : take(m, name, total))),
+        total > 0 && h('button', { class: 'add', onclick: () => { split = true; paint(m); } }, 'Dividir el pago')];
+    }
+
+    const rest = left();
+    const list = h('div', { class: 'parts' }, parts.map((p, i) => h('div', { class: 'stat' },
+      h('span', {}, p.method), h('b', {}, money(p.amount_cents)),
+      h('button', { class: 'icon', 'aria-label': 'Quitar pago', onclick: () => { parts.splice(i, 1); paint(m); } }, glyph('close')))));
+    if (!rest) return [title, list, h('button', { class: 'primary wide mid', onclick: () => pay(m, parts) }, glyph('check'), 'Cobrar')];
+    const amount = h('input', { inputMode: 'decimal', maxLength: 9, placeholder: money(rest), autocomplete: 'off', 'aria-label': 'Cantidad de este pago' });
+    return [title, list,
+      h('div', { class: 'change' }, h('span', {}, 'Falta'), h('b', {}, money(rest))),
+      h('label', {}, '¿Cuánto de este pago?'),
+      h('div', { class: 'pair' }, amount, h('button', { onclick: () => { amount.value = String(Math.ceil(rest / 2) / 100); } }, 'Mitad')),
+      h('p', { class: 'note' }, 'Vacío = todo lo que falta'),
+      methods((name) => {
+        const v = amount.value.trim() ? cents(amount) : rest;
+        if (v <= 0 || v > rest) { toast(v > rest ? 'Es más de lo que falta' : 'Revisa la cantidad'); return; }
+        if (name === 'Efectivo') askCash(m, v); else take(m, name, v);
+      }),
+      !parts.length && h('button', { class: 'add', onclick: () => { split = false; paint(m); } }, 'Un solo pago')];
   });
 }
 
-function paidDialog(orderId, mesa, total, method, change) {
+function paidDialog(orderId, mesa, total, list) {
+  const change = list.reduce((n, p) => n + (p.received_cents ? p.received_cents - p.amount_cents : 0), 0);
   openModal((m) => [
     h('div', { class: 'paid' },
       glyph('check'),
-      h('h2', {}, mesaLabel(mesa.name) + ' cobrada'),
-      h('p', {}, `${money(total)} · ${method}`),
+      h('h2', {}, labelOf(mesa) + ' cobrada'),
+      h('p', {}, list.length === 1 ? `${money(total)} · ${list[0].method}` : money(total)),
+      list.length > 1 && list.map((p) => h('p', {}, `${p.method} ${money(p.amount_cents)}`)),
       change > 0 && h('div', { class: 'change' }, h('span', {}, 'Cambio'), h('b', {}, money(change)))),
     h('div', { class: 'row' },
       h('button', { class: 'mid', onclick: () => printOrder(orderId) }, glyph('receipt'), 'Recibo'),
@@ -928,7 +1005,8 @@ async function cancelOrder() {
 function accountBody(onclose) {
   const ls = lines();
   const total = ls.reduce((s, l) => s + l.amount_cents, 0);
-  const title = head(onclose ? 'Cuenta' : 'Cuenta de ' + mesaLabel(S.mesa.name), onclose);
+  const who = customerHere();
+  const title = head(onclose ? (who ? 'Cuenta de ' + who : 'Cuenta') : `Cuenta de ${labelOf(S.mesa)}${who ? ', ' + who : ''}`, onclose);
   const d = draft();
   const unsent = d.length > 0 && [
     h('h3', {}, 'Sin enviar'),
@@ -971,7 +1049,8 @@ function placeBox(el, b) {
 }
 
 function openMesa(t) {
-  S.mesa = { id: t.id, name: t.name, icon: t.icon };
+  S.mesa = { id: t.id, name: t.name, area: t.area, icon: t.icon };
+  if (!S.drafts[t.id]) delete S.names[t.id];   // nombre de alguien que al final no pidio
   S.order = null;
   S.cat = null;   // cada mesa empieza en la primera categoria
   S.act = null;
@@ -986,19 +1065,37 @@ function mesaFace(t) {
     h('span', { class: 'nm' + (/^\d+$/.test(t.name) ? '' : ' word') }, t.name),
     !busy && t.seats > 0 && h('span', { class: 'cap' }, glyph('user'), t.seats),
     busy && h('span', { class: 'amt' }, money(t.total_cents)),
-    busy && h('span', { class: 'ago' }, since(t.opened_at)),
+    busy && (t.customer ? h('span', { class: 'ago who' }, t.customer) : h('span', { class: 'ago' }, since(t.opened_at))),
   ];
 }
 function mesaButton(t, cls) {
   const busy = !!t.order_id;
   return h('button', {
     class: cls + (busy ? ' busy' : ''),
-    'aria-label': mesaLabel(t.name) + (busy ? ', ocupada, ' + money(t.total_cents) : ', libre') + (t.todo ? `, faltan ${t.todo} por servir` : '') + (S.drafts[t.id] ? ', pedido sin enviar' : '') + (t.seats ? `, ${t.seats} personas` : ''),
+    vars: { '--z': areaColor(t.area) },
+    'aria-label': labelOf(t) + (t.customer ? ', ' + t.customer : '') + (busy ? ', ocupada, ' + money(t.total_cents) : ', libre') + (t.todo ? `, faltan ${t.todo} por servir` : '') + (S.drafts[t.id] ? ', pedido sin enviar' : '') + (t.seats ? `, ${t.seats} personas` : ''),
     onclick: () => openMesa(t),
   }, mesaFace(t),
   S.drafts[t.id] ? h('span', { class: 'todo unsent' }, '!')
     : t.todo > 0 && h('span', { class: 'todo' }, t.todo),
   cls === 'card' && busy && t.seats > 0 && h('span', { class: 'cap corner' }, glyph('user'), t.seats));
+}
+const areaColor = (name) => (S.areas.find((a) => a.name === name) || {}).color || '#f7ece4';
+// Cada zona se pinta en el piso alrededor de sus mesas, sin tener que dibujarla.
+function areaLayers(areas, mesas) {
+  return areas.map((a) => {
+    const mine = mesas.filter((m) => m.area === (a.k || a.name));
+    return mine.length > 0 && h('div', { class: 'area', 'aria-hidden': 'true', vars: { '--z': a.color } }, mine.map((m) => {
+      const x = Math.max(0, m.x - 4);
+      const y = Math.max(0, m.y - 4);
+      const el = h('i');
+      placeBox(el, { x, y, w: Math.min(MAP, m.x + m.w + 4) - x, h: Math.min(MAP, m.y + m.h + 4) - y });
+      return el;
+    }));
+  }).filter(Boolean);
+}
+function legend(areas) {
+  return areas.length > 0 && h('div', { class: 'legend' }, areas.map((a) => h('span', { vars: { '--z': a.color } }, h('i'), a.name)));
 }
 function mesaClass(t) {
   return 'mesa' + (t.shape === 'round' ? ' circle' : '') + (t.w < 15 || t.h < 15 ? ' small' : '');
@@ -1037,25 +1134,45 @@ function zoneEl(z) {
 
 function floorMap() {
   return h('div', { class: 'map' },
+    areaLayers(S.areas, S.mesas),
     S.zones.map(zoneEl),
     S.mesas.map(seatsEl),
     S.mesas.map((t) => { const el = mesaButton(t, mesaClass(t)); placeBox(el, t); return el; }));
 }
 function floorCards() {
   const list = [...S.mesas].sort((a, b) => a.name.localeCompare(b.name, 'es', { numeric: true }));
-  return h('div', { class: 'cards' }, list.map((t) => mesaButton(t, 'card')));
+  const cards = (ts) => h('div', { class: 'cards' }, ts.map((t) => mesaButton(t, 'card')));
+  const rest = list.filter((t) => !S.areas.some((a) => a.name === t.area));
+  return h('div', { class: 'groups' }, S.areas.map((a) => {
+    const mine = list.filter((t) => t.area === a.name);
+    return mine.length > 0 && [h('h3', { vars: { '--z': a.color } }, a.name), cards(mine)];
+  }), rest.length > 0 && [S.areas.length > 0 && h('h3', {}, 'Otras'), cards(rest)]);
 }
 
 // ---------- editar el plano ----------
 // Todo se cambia en el telefono y se manda junto al guardar; cancelar no deja rastro.
+// Se edita una plantilla a la vez. Mientras tanto m.area es la clave de la zona, para poder cambiarle el nombre.
 async function startEdit() {
-  try { await loadMesas(); } catch (e) { toast(e.message); return; }
-  const copy = (list) => list.map((b) => ({ ...b, k: uid() }));
-  S.edit = { mesas: copy(S.mesas), zones: copy(S.zones), gone: [], sel: null, undo: [] };
+  try {
+    await loadMesas();
+    const r = await api('/api/admin/plans');
+    S.edit = { plans: r.plans, live: r.live };
+    openPlan(r.plans.find((p) => p.id === r.live) || r.plans[0]);
+  } catch (e) { S.edit = null; toast(e.message); }
+}
+function openPlan(p) {
+  const areas = p.areas.map((a) => ({ ...a, k: uid() }));
+  Object.assign(S.edit, {
+    id: p.id, name: p.name, days: [...p.days], areas,
+    mesas: p.mesas.map((m) => ({ ...m, k: uid(), area: (areas.find((a) => a.name === m.area) || { k: '' }).k })),
+    zones: p.zones.map((z) => ({ ...z, k: uid() })),
+    sel: null, undo: [], dirty: false,
+  });
   render();
 }
+const dropChanges = () => !(S.edit.undo.length || S.edit.dirty) || confirm('¿Salir sin guardar los cambios del plano?');
 function stopEdit() {
-  if (S.edit.undo.length && !confirm('¿Salir sin guardar los cambios del plano?')) return;
+  if (!dropChanges()) return;
   S.edit = null;
   render();
   refresh();
@@ -1063,12 +1180,14 @@ function stopEdit() {
 async function saveEdit(btn) {
   const E = S.edit;
   btn.disabled = true;
+  let r;
   try {
-    await api('/api/admin/floor', {
-      mesas: [
-        ...E.gone.map((id) => ({ id, active: false })),
-        ...E.mesas.map(({ id, name, icon, shape, x, y, w, h: hh, seats }) => ({ id, name, icon, shape, x, y, w, h: hh, seats })),
-      ],
+    r = await api('/api/admin/floor', {
+      plan: { id: E.id, name: E.name, days: E.days },
+      areas: E.areas.map(({ name, color }) => ({ name, color })),
+      mesas: E.mesas.map(({ id, name, area, icon, shape, x, y, w, h: hh, seats }) => ({
+        id, name, area: (E.areas.find((a) => a.k === area) || { name: '' }).name, icon, shape, x, y, w, h: hh, seats,
+      })),
       zones: E.zones.map(({ name, x, y, w, h: hh }) => ({ name, x, y, w, h: hh })),
     });
   } catch (e) {
@@ -1077,7 +1196,13 @@ async function saveEdit(btn) {
     return;
   }
   S.edit = null;
-  toast('Plano guardado');
+  toast(r.plan === r.live ? 'Plano guardado' : `${E.name} guardada; hoy no se usa`);
+  go('mesas');
+}
+async function planAction(what, done) {
+  try { await api(`/api/admin/plans/${S.edit.id}/${what}`, {}); } catch (e) { toast(e.message); return; }
+  S.edit = null;
+  toast(done);
   go('mesas');
 }
 
@@ -1091,7 +1216,7 @@ function floorEditor() {
   const minSize = (b) => (isZone(b) ? 2 : 10);
   const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
-  const snapshot = () => JSON.stringify({ mesas: E.mesas, zones: E.zones, gone: E.gone });
+  const snapshot = () => JSON.stringify({ mesas: E.mesas, zones: E.zones, areas: E.areas, name: E.name, days: E.days });
   const remember = (snap) => { E.undo.push(snap || snapshot()); if (E.undo.length > 50) E.undo.shift(); };
   const change = (fn) => { remember(); fn(); draw(); };
   const undo = () => {
@@ -1117,16 +1242,23 @@ function floorEditor() {
     }
     return { x: 42, y: 42 };
   };
-  const nextNumber = () => String(Math.max(0, ...E.mesas.map((m) => parseInt(m.name, 10) || 0)) + 1);
+  // Cada zona lleva su propia numeracion.
+  const nextNumber = (area) => String(Math.max(0, ...E.mesas.filter((m) => m.area === area).map((m) => parseInt(m.name, 10) || 0)) + 1);
+  const colorOf = (area) => (E.areas.find((a) => a.k === area) || {}).color || '#f7ece4';
+  // De arriba a abajo y de izquierda a derecha.
+  const renumber = (area) => change(() => {
+    const row = (m) => Math.round((m.y + m.h / 2) / 10);
+    E.mesas.filter((m) => m.area === area && /^\d+$/.test(m.name)).sort((a, b) => row(a) - row(b) || a.x - b.x)
+      .forEach((m, i) => { m.name = String(i + 1); });
+  });
   const add = (list, b) => change(() => {
     const item = { ...b, k: uid(), ...freeSpot(b.w, b.h) };
     list.push(item);
     E.sel = item.k;
   });
   const remove = (b) => {
-    if (b.id && (S.mesas.find((m) => m.id === b.id) || {}).order_id) { toast('Tiene una cuenta abierta'); return; }
+    if (E.id === E.live && b.id && (S.mesas.find((m) => m.id === b.id) || {}).order_id) { toast('Tiene una cuenta abierta'); return; }
     change(() => {
-      if (b.id && !isZone(b)) E.gone.push(b.id);
       E.zones = E.zones.filter((x) => x !== b);
       E.mesas = E.mesas.filter((x) => x !== b);
       E.sel = null;
@@ -1135,10 +1267,10 @@ function floorEditor() {
 
   const drawMap = () => {
     const sel = current();
-    map.replaceChildren(...E.mesas.map((m) => seatsEl({ ...m, order_id: null })), ...all().map((b) => {
+    map.replaceChildren(...areaLayers(E.areas, E.mesas), ...E.mesas.map((m) => seatsEl({ ...m, order_id: null })), ...all().map((b) => {
       const zone = isZone(b);
       const clash = !zone && E.mesas.some((o) => o !== b && overlaps(o, b));
-      const el = zone ? zoneEl(b) : h('div', { class: mesaClass(b) }, mesaFace({ ...b, order_id: null }));
+      const el = zone ? zoneEl(b) : h('div', { class: mesaClass(b), vars: { '--z': colorOf(b.area) } }, mesaFace({ ...b, order_id: null }));
       if (b === sel) el.classList.add('sel');
       if (clash) el.classList.add('clash');
       el.dataset.k = b.k;
@@ -1155,30 +1287,80 @@ function floorEditor() {
   const drawTools = () => {
     const b = current();
     const undoBtn = h('button', { class: 'mid', disabled: !E.undo.length, onclick: undo }, glyph('again'), 'Deshacer');
+    // Un campo de texto guarda un solo paso de Deshacer, aunque se escriban muchas letras.
+    const typing = (attrs, set) => {
+      const input = h('input', { autocomplete: 'off', ...attrs });
+      let typed = false;
+      input.addEventListener('input', () => {
+        if (!typed) { remember(); typed = true; undoBtn.disabled = false; }
+        set(input.value.trim());
+        drawMap();
+      });
+      return input;
+    };
     if (!b) {
-      tools.replaceChildren(
-        h('p', {}, 'Arrastra una mesa para moverla. Tócala para cambiarle el número o el tamaño.'),
-        h('div', { class: 'pair' },
-          h('button', { class: 'primary', onclick: () => add(E.mesas, { name: nextNumber(), icon: '', shape: 'sq', w: 16, h: 16, seats: 4 }) }, '+ Mesa'),
-          undoBtn),
-        h('label', {}, 'Agregar al plano'),
+      const newMesa = (area) => add(E.mesas, { name: nextNumber(area), area, icon: '', shape: 'sq', w: 16, h: 16, seats: 4 });
+      const base = E.id === E.plans[0].id;
+      tools.replaceChildren(...[
+        h('p', {}, 'Arrastra una mesa para moverla. Tócala para cambiarle la zona, el número o el tamaño.'),
+        h('div', { class: 'pick' }, E.areas.length
+          ? E.areas.map((a) => h('button', { class: 'zoned', vars: { '--z': a.color }, onclick: () => newMesa(a.k) }, '+ ' + a.name))
+          : h('button', { class: 'primary', onclick: () => newMesa('') }, '+ Mesa')),
+        undoBtn,
+        h('h3', {}, 'Zonas'),
+        E.areas.map((a) => h('div', { class: 'arearow', vars: { '--z': a.color } },
+          h('button', {
+            class: 'tint', 'aria-label': 'Cambiar color de ' + a.name,
+            onclick: () => change(() => { a.color = AREA_COLORS[(AREA_COLORS.indexOf(a.color) + 1) % AREA_COLORS.length]; }),
+          }),
+          typing({ value: a.name, maxLength: 14, 'aria-label': 'Nombre de la zona' }, (v) => { a.name = v; }),
+          h('button', { 'aria-label': 'Numerar desde 1 ' + a.name, onclick: () => renumber(a.k) }, '1 2 3'),
+          h('button', {
+            class: 'icon', 'aria-label': 'Quitar zona ' + a.name,
+            onclick: () => {
+              if (E.mesas.some((m) => m.area === a.k)) { toast('Primero cambia de zona sus mesas'); return; }
+              change(() => { E.areas = E.areas.filter((x) => x !== a); });
+            },
+          }, glyph('close')))),
+        E.areas.length < 12 && h('button', {
+          onclick: () => change(() => {
+            const color = AREA_COLORS.find((x) => !E.areas.some((a) => a.color === x)) || AREA_COLORS[0];
+            E.areas.push({ k: uid(), name: 'Zona ' + (E.areas.length + 1), color });
+          }),
+        }, '+ Zona'),
+        h('h3', {}, 'Plantilla'),
+        typing({ value: E.name, maxLength: 20, 'aria-label': 'Nombre de la plantilla' }, (v) => { E.name = v; }),
+        base ? h('p', {}, 'Se usa los días que no tengan otra plantilla.') : [
+          h('div', { class: 'days' }, DAYS.map(([d, letter, full]) => h('button', {
+            class: E.days.includes(d) ? 'on' : '', 'aria-label': full, 'aria-pressed': String(E.days.includes(d)),
+            onclick: () => change(() => { E.days = E.days.includes(d) ? E.days.filter((x) => x !== d) : [...E.days, d]; }),
+          }, letter))),
+          h('p', {}, 'Días en que se pone sola. Cambia a las 6 am.'),
+        ],
+        E.id && E.id !== E.live && h('button', {
+          onclick: () => { if (E.undo.length) toast('Primero guarda los cambios'); else planAction('today', 'Hoy se usa ' + E.name); },
+        }, 'Usar hoy'),
+        E.id && !base && h('button', { class: 'bad', onclick: () => { if (confirm(`¿Borrar la plantilla ${E.name}?`)) planAction('delete', 'Plantilla borrada'); } }, 'Borrar plantilla'),
+        h('h3', {}, 'Agregar al plano'),
         h('div', { class: 'pick' }, ZONES.map(([z, w, hh]) => h('button', { onclick: () => add(E.zones, { name: z, w, h: hh }) }, z || 'Pared')),
-          h('button', { onclick: () => add(E.zones, { name: 'Zona', w: 20, h: 10 }) }, 'Otra zona')));
+          h('button', { onclick: () => add(E.zones, { name: 'Otro', w: 20, h: 10 }) }, 'Otro')),
+      ].flat(Infinity).filter(Boolean));
       return;
     }
     const zone = isZone(b);
-    const name = h('input', { value: b.name, maxLength: zone ? 14 : 12, autocomplete: 'off', placeholder: zone ? 'Sin nombre (pared)' : '', 'aria-label': 'Número o nombre' });
-    let typed = false;
-    name.addEventListener('input', () => {
-      if (!typed) { remember(); typed = true; undoBtn.disabled = false; }
-      b.name = name.value.trim();
-      drawMap();
-    });
+    const name = typing({ value: b.name, maxLength: zone ? 14 : 12, placeholder: zone ? 'Sin nombre (pared)' : '', 'aria-label': 'Número o nombre' }, (v) => { b.name = v; });
     const size = (label, key) => h('div', { class: 'size' }, h('span', {}, label),
       h('button', { 'aria-label': 'Menos ' + label.toLowerCase(), onclick: () => change(() => { b[key] -= GRID; fit(b); }) }, '−'),
       h('button', { 'aria-label': 'Más ' + label.toLowerCase(), onclick: () => change(() => { b[key] += GRID; fit(b); }) }, '+'));
     tools.replaceChildren(...[
       h('div', { class: 'pair' }, name, h('button', { onclick: () => { E.sel = null; draw(); } }, 'Cerrar')),
+      !zone && E.areas.length > 0 && h('div', { class: 'pick' }, E.areas.map((a) => h('button', {
+        class: 'zoned' + (b.area === a.k ? ' on' : ''), 'aria-pressed': String(b.area === a.k), vars: { '--z': a.color },
+        onclick: () => {
+          if (b.area === a.k) return;
+          change(() => { if (/^\d+$/.test(b.name)) b.name = nextNumber(a.k); b.area = a.k; });
+        },
+      }, a.name))),
       !zone && h('div', { class: 'size people' }, h('span', {}, 'Personas'),
         h('button', { 'aria-label': 'Menos personas', disabled: b.seats <= 0, onclick: () => change(() => { b.seats -= 1; }) }, '−'),
         h('b', {}, b.seats),
@@ -1187,7 +1369,7 @@ function floorEditor() {
       h('div', { class: 'pick' },
         h('button', { onclick: () => change(() => { [b.w, b.h] = [b.h, b.w]; fit(b); }) }, 'Girar'),
         !zone && h('button', { onclick: () => change(() => { b.shape = b.shape === 'round' ? 'sq' : 'round'; }) }, b.shape === 'round' ? 'Cuadrada' : 'Redonda'),
-        h('button', { onclick: () => add(zone ? E.zones : E.mesas, { ...b, id: undefined, name: zone ? b.name : nextNumber() }) }, 'Duplicar'),
+        h('button', { onclick: () => add(zone ? E.zones : E.mesas, { ...b, id: undefined, name: zone ? b.name : nextNumber(b.area) }) }, 'Duplicar'),
         h('button', { class: 'bad', onclick: () => remove(b) }, 'Quitar')),
       !zone && h('div', { class: 'emojis' }, MESA_ICONS.map((em) => h('button', {
         class: em === (b.icon || '') ? 'on' : '', 'aria-label': em ? 'Distintivo ' + em : 'Sin distintivo',
@@ -1245,6 +1427,19 @@ function floorEditor() {
     h('div', { class: 'top' },
       h('button', { class: 'icon', 'aria-label': 'Salir sin guardar', onclick: stopEdit }, glyph('close')),
       h('h1', {}, 'Editar plano'), save),
+    h('div', { class: 'chips plans' }, E.plans.map((p) => h('button', {
+      class: p.id === E.id ? 'on' : '', 'aria-pressed': String(p.id === E.id),
+      onclick: () => { if (p.id !== E.id && dropChanges()) openPlan(p); },
+    }, p.name, p.id === E.live && h('small', {}, 'hoy'))),
+    E.id ? h('button', {
+      class: 'split',
+      onclick: () => {
+        // Parte de lo que se esta viendo, para no empezar de cero.
+        if (E.undo.length) { toast('Primero guarda los cambios'); return; }
+        Object.assign(E, { id: null, name: 'Plantilla ' + (E.plans.length + 1), days: [], sel: null, undo: [], dirty: true });
+        render();
+      },
+    }, '+ Plantilla') : h('button', { class: 'on' }, 'Nueva')),
     h('div', { class: 'edit-body' }, h('div', { class: 'map-wrap' }, map), tools));
 }
 
@@ -1497,6 +1692,7 @@ const views = {
         open > 0 && h('span', { class: 'hot' }, h('b', {}, money(open)))),
       pushBar(),
       h('div', { class: 'switch' }, tab('mapa', 'Mapa', 'plan'), tab('tarjetas', 'Tarjetas', 'grid')),
+      S.floorView === 'mapa' && legend(S.areas.filter((a) => S.mesas.some((t) => t.area === a.name))),
       S.floorView === 'tarjetas' ? floorCards() : h('div', { class: 'map-wrap' }, floorMap()),
       admin && S.floorView === 'mapa' && h('div', { class: 'edit-link' },
         h('button', { class: 'mid', onclick: startEdit }, glyph('move'), 'Editar plano')));
@@ -1521,7 +1717,7 @@ const views = {
       list.length ? h('div', { class: 'tickets' }, list.map(({ r, items, live }) => {
         const late = Date.now() - r.created_at > LATE_MIN * 60000;
         return h('article', { class: 'tk' + (late ? ' late' : '') },
-          h('header', {}, h('b', {}, mesaLabel(r.mesa_name)), h('span', { class: 'when' }, since(r.created_at)),
+          h('header', {}, h('b', {}, mesaLabel(r.mesa_name), r.customer && h('i', {}, r.customer)), h('span', { class: 'when' }, since(r.created_at)),
             h('small', {}, `Ronda ${r.number}, ${r.by_name}${r.paid ? ', ya pagó' : ''}`)),
           groupItems(items).map((g) => (g.cancelled
             ? h('div', { class: 'ritem gone' }, h('b', {}, g.qty), h('span', {}, g.name, h('small', {}, 'Cancelado')))
@@ -1553,9 +1749,10 @@ const views = {
       h('div', { class: 'order-main' },
         h('div', { class: 'top' },
           h('button', { class: 'icon', 'aria-label': 'Volver a las mesas', onclick: leaveMesa }, glyph('back')),
-          h('h1', {}, mesaLabel(S.mesa.name),
+          h('h1', {}, labelOf(S.mesa),
             h('small', {}, S.order ? `${S.order.opened_name}, hace ${since(S.order.opened_at)}` : 'Cuenta nueva')),
           roundItems().length > 0 && h('button', { class: 'again', onclick: roundDialog }, glyph('again'), 'Otra ronda')),
+        h('button', { class: 'name' + (customerHere() ? '' : ' none'), onclick: askName }, glyph('user'), customerHere() || 'Agregar nombre'),
         S.offline && h('div', { class: 'offline' },
           waiting ? `Sin conexión: ${waiting} por enviar` : 'Sin conexión'),
         prods.length

@@ -2,7 +2,7 @@
 const { DatabaseSync } = require('node:sqlite');
 const path = require('path');
 const fs = require('fs');
-const { MENU, DEMO } = require('./menu');
+const { MENU, DEMO, CARTA_2, RENAMED_2 } = require('./menu');
 
 // En Railway los datos viven en el volumen (RAILWAY_VOLUME_MOUNT_PATH); en local, en data/.
 const DATA_DIR = process.env.BARPOS_DATA || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, '..', 'data');
@@ -160,6 +160,30 @@ db.exec('CREATE INDEX IF NOT EXISTS items_round ON order_items(round_id)');
 db.exec('UPDATE order_items SET delivered_at = ready_at WHERE delivered_at IS NULL AND ready_at IS NOT NULL');
 const newSeats = addColumn('mesas', 'seats', 'INTEGER NOT NULL DEFAULT 4');   // para cuantas personas
 addColumn('orders', 'received_cents', 'INTEGER');
+addColumn('orders', 'customer', "TEXT NOT NULL DEFAULT ''");         // a nombre de quien esta la cuenta
+addColumn('orders', 'mesa_label', 'TEXT');                          // como se llamaba la mesa al cerrar la cuenta
+addColumn('mesas', 'area', "TEXT NOT NULL DEFAULT ''");             // zona: Techo, Periqueras, Pasto...
+
+// Plantillas del plano (ver floor.js) y pagos: una cuenta puede cobrarse con varias formas de pago.
+db.exec(`
+CREATE TABLE IF NOT EXISTS plans (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  days TEXT NOT NULL DEFAULT '',        -- dias en que se usa, 0 = domingo; vacio = los que sobran
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id),
+  method TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
+  received_cents INTEGER                -- con cuanto pago, solo efectivo
+);
+CREATE INDEX IF NOT EXISTS payments_order ON payments(order_id);
+INSERT INTO payments(order_id, method, amount_cents, received_cents)
+  SELECT id, payment_method, total_cents, received_cents FROM orders o
+  WHERE status = 'paid' AND payment_method IS NOT NULL AND NOT EXISTS (SELECT 1 FROM payments WHERE order_id = o.id);
+`);
 
 function tx(fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -206,21 +230,30 @@ function audit(userId, action, detail) {
     .run(userId ?? null, action, detail || '', Date.now());
 }
 
-// Carga el menu base (menu.js) una sola vez. Al bar que traia el menu inventado de la
+// Carga el menu base (menu.js) una sola vez por version de la carta. Al bar que traia el menu inventado de la
 // primera version se le retira: lo que nadie edito toma el precio de la carta o se oculta
 // (nada se borra, sus ventas siguen en el corte). Lo que el encargado cambio se respeta.
+// Version 1: menu inventado. 2: primera carta. 3: carta completa, con botellas y shots.
 function loadMenu() {
   const version = getSecret('menu');
-  if (version === '2') return;
+  if (version === '3') return;
   tx(() => {
-    const free = new Set();   // productos inventados que nadie ha tocado
+    const free = new Set();   // productos de versiones anteriores que nadie ha tocado
     if (version === '1') {
       for (const p of db.prepare('SELECT id, name, price_cents FROM products WHERE active = 1 AND stock IS NULL').all()) {
         if (DEMO[p.name] * 100 === p.price_cents) free.add(p.id);
       }
       for (const pid of free) db.prepare('UPDATE products SET active = 0 WHERE id = ?').run(pid);
-      db.prepare('UPDATE categories SET sort = sort + ?').run(MENU.length);
+    } else if (version === '2') {
+      // Salio de la carta. Solo se oculta si nadie lo cambio.
+      db.prepare("UPDATE products SET active = 0 WHERE name = 'Tradicional Cristalino' AND price_cents = 14000 AND stock IS NULL").run();
+      for (const [from, to] of Object.entries(RENAMED_2)) db.prepare('UPDATE products SET name = ? WHERE name = ?').run(to, from);
+      // Se actualiza lo que conserva el precio de la primera carta y vuelve lo inventado que se oculto.
+      for (const p of db.prepare('SELECT id, name, price_cents, active FROM products WHERE stock IS NULL').all()) {
+        if ((p.active ? CARTA_2 : DEMO)[p.name] * 100 === p.price_cents) free.add(p.id);
+      }
     }
+    if (version) db.prepare('UPDATE categories SET sort = sort + ?').run(MENU.length);
     MENU.forEach(([name, icon, color, station, notes, prods], i) => {
       const old = db.prepare('SELECT id, notes FROM categories WHERE name = ? COLLATE NOCASE').get(name);
       const catId = old ? old.id
@@ -235,7 +268,7 @@ function loadMenu() {
         }
       }
     });
-    setSetting('secret_menu', '2');
+    setSetting('secret_menu', '3');
   });
 }
 loadMenu();

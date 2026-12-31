@@ -3,9 +3,10 @@ const { db, tx, getSettings, setSetting, getSecret, audit, NO_VOLUME } = require
 const auth = require('./auth');
 const printer = require('./printer');
 const push = require('./push');
+const floor = require('./floor');
+const { LABEL, mesaLabel, businessDate, DAY_CUT_HOUR } = floor;
 
 const UNDO_MS = 3 * 60 * 1000;      // el mesero puede quitar lo que el mismo agrego en este lapso
-const DAY_CUT_HOUR = 6;             // el "dia" del bar termina a las 6 am
 const METHODS = ['Efectivo', 'Tarjeta', 'Transferencia'];
 const PREP_MS = 18 * 60 * 60 * 1000; // lo no entregado deja de salir en preparacion despues de esto
 const STATIONS = ['barra', 'cocina', 'no'];
@@ -64,7 +65,7 @@ function box(b, min) {
 }
 // Zonas del plano que no son mesas (entrada, baños, paredes...).
 function zones() {
-  try { return JSON.parse(getSecret('zones') || '[]'); } catch (e) { return []; }
+  return floor.parse(getSecret('zones'), []);
 }
 function pin(v) {
   const s = String(v ?? '');
@@ -98,12 +99,14 @@ function sse(req, res) {
   req.on('close', () => clients.delete(res));
 }
 setInterval(() => { for (const res of clients.keys()) res.write(': ping\n\n'); }, 25000).unref();
+// Al empezar otro dia del bar entra su plantilla del plano.
+setInterval(() => { if (floor.refreshPlan()) broadcast(); }, 60000).unref();
 
 // ---------- consultas compartidas ----------
 function orderView(orderId) {
   const o = db.prepare(`
-    SELECT o.id, o.mesa_id, o.status, o.opened_at, o.closed_at, o.payment_method, o.received_cents,
-           m.name AS mesa_name, u.name AS opened_name
+    SELECT o.id, o.mesa_id, o.status, o.opened_at, o.closed_at, o.payment_method, o.received_cents, o.customer,
+           ${LABEL} AS mesa_name, u.name AS opened_name
     FROM orders o JOIN mesas m ON m.id = o.mesa_id JOIN users u ON u.id = o.opened_by
     WHERE o.id = ?`).get(orderId);
   if (!o) return null;
@@ -118,12 +121,21 @@ function orderView(orderId) {
     FROM order_items WHERE order_id = ? AND cancelled_at IS NULL ORDER BY id`).all(orderId);
   for (const r of o.rounds) r.items = items.filter((i) => i.round_id === r.id);
   o.rounds = o.rounds.filter((r) => r.items.length);
+  o.payments = db.prepare('SELECT method, amount_cents, received_cents FROM payments WHERE order_id = ? ORDER BY id').all(orderId);
   return o;
 }
 
 function openOrderOf(mesaId) {
   const row = db.prepare("SELECT id FROM orders WHERE mesa_id = ? AND status = 'open'").get(mesaId);
   return row ? orderView(row.id) : null;
+}
+
+// Una mesa que no esta en la plantilla de hoy sigue disponible mientras tenga cuenta abierta.
+function getMesa(mesaId) {
+  const mesa = db.prepare(`SELECT id, name, area, icon FROM mesas m WHERE id = ?
+    AND (active = 1 OR EXISTS (SELECT 1 FROM orders WHERE mesa_id = m.id AND status = 'open'))`).get(mesaId);
+  if (!mesa) throw new HttpError(404, 'La mesa no existe');
+  return mesa;
 }
 
 function getOpenOrder(orderId) {
@@ -257,18 +269,18 @@ route('GET', '/api/catalog', 'any', () => ({
 
 route('GET', '/api/mesas', 'any', () => ({
   mesas: db.prepare(`
-    SELECT m.id, m.name, m.icon, m.shape, m.x, m.y, m.w, m.h, m.seats, o.id AS order_id, o.opened_at,
+    SELECT m.id, m.name, m.area, m.icon, m.shape, m.x, m.y, m.w, m.h, m.seats, o.id AS order_id, o.opened_at, o.customer,
       (SELECT COALESCE(SUM(price_cents), 0) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL) AS total_cents,
       (SELECT COUNT(*) FROM order_items WHERE order_id = o.id AND cancelled_at IS NULL AND delivered_at IS NULL) AS todo
     FROM mesas m LEFT JOIN orders o ON o.mesa_id = m.id AND o.status = 'open'
-    WHERE m.active = 1 ORDER BY m.sort, m.id`).all(),
+    WHERE m.active = 1 OR o.id IS NOT NULL ORDER BY m.sort, m.id`).all(),
+  areas: (floor.plans().find((p) => p.id === floor.livePlanId()) || { areas: [] }).areas,
   zones: zones(),
   prep: prepRounds().length,
 }));
 
 route('GET', '/api/mesas/:id/order', 'any', (c) => {
-  const mesa = db.prepare('SELECT id, name, icon FROM mesas WHERE id = ? AND active = 1').get(c.params.id);
-  if (!mesa) throw new HttpError(404, 'La mesa no existe');
+  const mesa = getMesa(c.params.id);
   return { mesa, order: openOrderOf(mesa.id) };
 });
 
@@ -277,14 +289,15 @@ function addRound(c, uid, list) {
   if (!Array.isArray(list) || !list.length) throw new HttpError(400, 'El pedido esta vacio');
   if (list.length > 200) throw new HttpError(400, 'Son demasiados productos en un solo pedido');
   const order = tx(() => {
-    const mesa = db.prepare('SELECT id FROM mesas WHERE id = ? AND active = 1').get(c.params.id);
-    if (!mesa) throw new HttpError(404, 'La mesa no existe');
+    const mesa = getMesa(c.params.id);
     const dup = db.prepare('SELECT order_id FROM rounds WHERE uid = ?').get(uid)
       || db.prepare('SELECT order_id FROM order_items WHERE uid = ?').get(text(list[0].uid, 64, 'el identificador'));
     if (dup) return orderView(dup.order_id); // reintento del telefono: ya estaba guardado
     const now = Date.now();
     let o = db.prepare("SELECT id FROM orders WHERE mesa_id = ? AND status = 'open'").get(mesa.id);
     if (!o) o = { id: Number(db.prepare('INSERT INTO orders(mesa_id, opened_by, opened_at) VALUES(?,?,?)').run(mesa.id, c.me.id, now).lastInsertRowid) };
+    const customer = optText(c.body.customer, 30);
+    if (customer) db.prepare("UPDATE orders SET customer = ? WHERE id = ? AND customer = ''").run(customer, o.id);
     const number = db.prepare('SELECT COALESCE(MAX(number), 0) + 1 AS n FROM rounds WHERE order_id = ?').get(o.id).n;
     const roundId = Number(db.prepare('INSERT INTO rounds(order_id, number, created_by, created_at, uid) VALUES(?,?,?,?,?)').run(o.id, number, c.me.id, now, uid).lastInsertRowid);
     const product = db.prepare(`SELECT p.*, CASE WHEN p.station = '' THEN c.station ELSE p.station END AS place
@@ -309,19 +322,27 @@ route('POST', '/api/mesas/:id/rounds', 'any', (c) => addRound(c, text(c.body.uid
 // Version anterior de la pantalla: un producto a la vez.
 route('POST', '/api/mesas/:id/items', 'any', (c) => addRound(c, text(c.body.uid, 64, 'el identificador'), [c.body]));
 
+// A nombre de quien esta la cuenta. Vacio lo quita.
+route('POST', '/api/orders/:id/customer', 'any', (c) => {
+  const o = getOpenOrder(c.params.id);
+  db.prepare('UPDATE orders SET customer = ? WHERE id = ?').run(optText(c.body.customer, 30), o.id);
+  broadcast();
+  return { order: orderView(o.id) };
+});
+
 // ---------- preparacion ----------
 // Rondas con algo por preparar, de la mas vieja a la mas nueva. Incluye mesas que ya pagaron.
 function prepRounds() {
   const items = db.prepare(`
     SELECT i.id, i.round_id, i.name, i.note, i.station, i.cancelled_at, p.icon,
-           r.number, r.created_at, u.name AS by_name, m.name AS mesa_name, o.status
+           r.number, r.created_at, u.name AS by_name, ${LABEL} AS mesa_name, o.customer, o.status
     FROM rounds r JOIN order_items i ON i.round_id = r.id JOIN orders o ON o.id = r.order_id
     JOIN mesas m ON m.id = o.mesa_id JOIN users u ON u.id = r.created_by JOIN products p ON p.id = i.product_id
     WHERE r.created_at > ? AND i.delivered_at IS NULL AND o.status <> 'cancelled' ORDER BY r.id, i.id`).all(Date.now() - PREP_MS);
   const rounds = new Map();
   for (const i of items) {
     if (!rounds.has(i.round_id)) {
-      rounds.set(i.round_id, { id: i.round_id, number: i.number, created_at: i.created_at, by_name: i.by_name, mesa_name: i.mesa_name, paid: i.status === 'paid', items: [] });
+      rounds.set(i.round_id, { id: i.round_id, number: i.number, created_at: i.created_at, by_name: i.by_name, mesa_name: i.mesa_name, customer: i.customer, paid: i.status === 'paid', items: [] });
     }
     rounds.get(i.round_id).items.push({
       id: i.id, name: i.name, note: i.note, station: i.station, icon: i.icon, cancelled: !!i.cancelled_at,
@@ -368,7 +389,7 @@ function queueNotice(itemId, back, device) {
 }
 function sendNotice(roundId, n) {
   if (!n.items.size) return;
-  const r = db.prepare(`SELECT r.created_by, r.number, m.id AS mesa_id, m.name FROM rounds r
+  const r = db.prepare(`SELECT r.created_by, r.number, m.id AS mesa_id, ${LABEL} AS mesa_name, o.customer FROM rounds r
     JOIN orders o ON o.id = r.order_id JOIN mesas m ON m.id = o.mesa_id WHERE r.id = ?`).get(roundId);
   const items = db.prepare('SELECT id, name, note, delivered_at FROM order_items WHERE round_id = ? AND cancelled_at IS NULL ORDER BY id').all(roundId);
   const count = new Map();
@@ -379,11 +400,10 @@ function sendNotice(roundId, n) {
   }
   if (!count.size) return;
   const left = items.filter((i) => !i.delivered_at).length;
-  const mesa = /^\d+$/.test(r.name) ? 'Mesa ' + r.name : r.name;
   notify(r.created_by, n.device, {
     round: roundId,
     mesa: r.mesa_id,
-    title: `${mesa}: ${left ? 'sale una parte' : 'ya está listo'}`,
+    title: `${r.mesa_name}${r.customer ? ', ' + r.customer : ''}: ${left ? 'sale una parte' : 'ya está listo'}`,
     body: [...count].map(([label, qty]) => `${qty} ${label}`).join(', ').slice(0, 600) + (left ? `. Faltan ${left}` : ''),
   });
 }
@@ -414,14 +434,15 @@ route('POST', '/api/orders/:id/remove', 'any', (c) => {
     const by = admin ? admin.id : c.me.id;
     db.prepare('UPDATE order_items SET cancelled_at = ?, cancelled_by = ? WHERE id = ?').run(Date.now(), by, item.id);
     restoreStock(item.product_id, 1);
-    const mesa = db.prepare('SELECT name FROM mesas WHERE id = ?').get(o.mesa_id);
-    audit(by, 'quitar_producto', `${item.name} $${(item.price_cents / 100).toFixed(2)} de ${mesa.name}` +
+    const mesa = db.prepare('SELECT name, area FROM mesas WHERE id = ?').get(o.mesa_id);
+    const label = mesaLabel(mesa.name, mesa.area);
+    audit(by, 'quitar_producto', `${item.name} $${(item.price_cents / 100).toFixed(2)} de ${label}` +
       (by !== c.me.id ? ` (pidio ${c.me.name})` : ''));
     const left = db.prepare('SELECT COUNT(*) n FROM order_items WHERE order_id = ? AND cancelled_at IS NULL').get(o.id).n;
     if (left === 0) {
       // Cuenta vacia: se cierra para liberar la mesa.
-      db.prepare("UPDATE orders SET status = 'cancelled', closed_at = ?, closed_by = ?, total_cents = 0 WHERE id = ?")
-        .run(Date.now(), by, o.id);
+      db.prepare("UPDATE orders SET status = 'cancelled', closed_at = ?, closed_by = ?, total_cents = 0, mesa_label = ? WHERE id = ?")
+        .run(Date.now(), by, label, o.id);
       return null;
     }
     return orderView(o.id);
@@ -431,9 +452,14 @@ route('POST', '/api/orders/:id/remove', 'any', (c) => {
 });
 
 route('POST', '/api/orders/:id/pay', 'any', (c) => {
-  const method = String(c.body.method ?? '');
-  if (!METHODS.includes(method)) throw new HttpError(400, 'Forma de pago invalida');
-  const received = method === 'Efectivo' && c.body.received_cents != null ? Number(c.body.received_cents) : null;
+  // Una sola forma de pago: { method, received_cents }. Varias: { payments: [{ method, amount_cents, received_cents }] }.
+  const split = Array.isArray(c.body.payments);
+  const parts = (split ? c.body.payments.slice(0, 30) : [c.body]).map((p) => {
+    const method = String((p && p.method) ?? '');
+    if (!METHODS.includes(method)) throw new HttpError(400, 'Forma de pago invalida');
+    return { method, amount: split ? Number(p.amount_cents) : null, received: method === 'Efectivo' && p.received_cents != null ? Number(p.received_cents) : null };
+  });
+  if (!parts.length) throw new HttpError(400, 'Falta la forma de pago');
   const order = tx(() => {
     const o = getOpenOrder(c.params.id);
     const view = orderView(o.id);
@@ -442,11 +468,19 @@ route('POST', '/api/orders/:id/pay', 'any', (c) => {
     if (c.body.total_cents != null && Number(c.body.total_cents) !== view.total_cents) {
       throw new HttpError(409, 'La cuenta cambió, revisa el total');
     }
-    if (received !== null && (!Number.isInteger(received) || received < view.total_cents || received > 100000000)) {
-      throw new HttpError(400, 'Lo recibido no alcanza');
+    for (const p of parts) {
+      if (!split) p.amount = view.total_cents;
+      if (!Number.isInteger(p.amount) || p.amount < 0 || (split && p.amount === 0)) throw new HttpError(400, 'Revisa las cantidades');
+      if (p.received !== null && (!Number.isInteger(p.received) || p.received < p.amount || p.received > 100000000)) {
+        throw new HttpError(400, 'Lo recibido no alcanza');
+      }
     }
-    db.prepare("UPDATE orders SET status = 'paid', closed_at = ?, closed_by = ?, total_cents = ?, payment_method = ?, received_cents = ? WHERE id = ?")
-      .run(Date.now(), c.me.id, view.total_cents, method, received, o.id);
+    if (parts.reduce((s, p) => s + p.amount, 0) !== view.total_cents) throw new HttpError(400, 'Los pagos no suman el total');
+    const method = [...new Set(parts.map((p) => p.method))].join(' + ');
+    db.prepare("UPDATE orders SET status = 'paid', closed_at = ?, closed_by = ?, total_cents = ?, payment_method = ?, received_cents = ?, mesa_label = ? WHERE id = ?")
+      .run(Date.now(), c.me.id, view.total_cents, method, parts.length === 1 ? parts[0].received : null, view.mesa_name, o.id);
+    const insert = db.prepare('INSERT INTO payments(order_id, method, amount_cents, received_cents) VALUES(?,?,?,?)');
+    for (const p of parts) insert.run(o.id, p.method, p.amount, p.received);
     audit(c.me.id, 'cobrar', `${view.mesa_name} $${(view.total_cents / 100).toFixed(2)} ${method}`);
     return orderView(o.id);
   });
@@ -466,8 +500,8 @@ route('POST', '/api/orders/:id/cancel', 'any', (c) => {
     for (const it of items) restoreStock(it.product_id, 1);
     db.prepare('UPDATE order_items SET cancelled_at = ?, cancelled_by = ? WHERE order_id = ? AND cancelled_at IS NULL')
       .run(now, admin.id, o.id);
-    db.prepare("UPDATE orders SET status = 'cancelled', closed_at = ?, closed_by = ?, total_cents = 0 WHERE id = ?")
-      .run(now, admin.id, o.id);
+    db.prepare("UPDATE orders SET status = 'cancelled', closed_at = ?, closed_by = ?, total_cents = 0, mesa_label = ? WHERE id = ?")
+      .run(now, admin.id, view.mesa_name, o.id);
     audit(admin.id, 'cancelar_cuenta', `${view.mesa_name} $${(view.total_cents / 100).toFixed(2)}` +
       (admin.id !== c.me.id ? ` (pidio ${c.me.name})` : ''));
   });
@@ -546,40 +580,102 @@ route('POST', '/api/admin/categories', 'admin', (c) => {
   return { ok: true };
 });
 
-// Guarda el plano completo de una vez: o queda todo, o no cambia nada.
+// Plantillas del plano, con todo su acomodo.
+route('GET', '/api/admin/plans', 'admin', () => ({ plans: floor.plans(), live: floor.livePlanId() }));
+
+// Guarda una plantilla completa de una vez: o queda todo, o no cambia nada.
 // Una mesa quitada solo se desactiva: sus ventas siguen en el corte.
 route('POST', '/api/admin/floor', 'admin', (c) => {
   const list = (v, max) => (Array.isArray(v) ? v.slice(0, max).filter((x) => x && typeof x === 'object') : []);
-  const mesas = list(c.body.mesas, 300);
-  const drawn = list(c.body.zones, 60).map((z) => ({ name: optText(z.name, 14), ...box(z, 2) }));
-  tx(() => {
+  const zoneList = list(c.body.zones, 60).map((z) => ({ name: optText(z.name, 14), ...box(z, 2) }));
+  const planId = tx(() => {
+    const all = floor.plans();
+    const meta = c.body.plan && typeof c.body.plan === 'object' ? c.body.plan : { id: floor.livePlanId() };
+    const old = meta.id ? all.find((p) => p.id === id(meta.id)) : null;
+    if (meta.id && !old) throw new HttpError(404, 'Esa plantilla ya no existe');
+    if (!old && all.length >= 20) throw new HttpError(409, 'Son demasiadas plantillas');
+    const live = !!old && old.id === floor.livePlanId();
+
+    const areas = c.body.areas === undefined && old ? old.areas
+      : list(c.body.areas, 12).map((a) => ({ name: text(a.name, 14, 'el nombre de una zona'), color: color(a.color) || '#ffb020' }));
+    const twice = areas.find((a, i) => areas.some((b, j) => j < i && b.name.toLowerCase() === a.name.toLowerCase()));
+    if (twice) throw new HttpError(409, `Hay dos zonas con el nombre ${twice.name}`);
+
+    const known = db.prepare('SELECT id, name, area, seats FROM mesas').all();
+    const seen = new Set();
+    const mesas = list(c.body.mesas, 300).filter((m) => m.active !== false).map((m) => {
+      const row = known.find((k) => k.id === Number(m.id));
+      const area = m.area === undefined && row ? row.area : areas.some((a) => a.name === m.area) ? m.area : '';
+      const seats = m.seats == null ? (row ? row.seats : 4) : Math.min(40, Math.max(0, Math.round(Number(m.seats) || 0)));
+      const out = { id: row ? row.id : null, name: text(m.name, 12, 'el nombre de una mesa'), area, icon: optText(m.icon, 8), shape: m.shape === 'round' ? 'round' : 'sq', ...box(m, 10), seats };
+      if (seen.has(out.id)) out.id = null;
+      if (out.id) seen.add(out.id);
+      return out;
+    });
+    const labels = new Set();
     for (const m of mesas) {
-      if (m.active === false) {
-        const mesaId = id(m.id);
-        const old = db.prepare('SELECT name FROM mesas WHERE id = ?').get(mesaId);
-        if (!old) continue;
-        if (db.prepare("SELECT id FROM orders WHERE mesa_id = ? AND status = 'open'").get(mesaId)) {
-          throw new HttpError(409, `${old.name} tiene una cuenta abierta`);
+      const label = mesaLabel(m.name, m.area);
+      if (labels.has(label.toLowerCase())) throw new HttpError(409, `Hay dos mesas con el nombre ${label}`);
+      labels.add(label.toLowerCase());
+    }
+    for (const m of mesas) {
+      if (m.id) continue;
+      // La misma mesa en otra plantilla (o una que se habia quitado) es la misma, con su historia.
+      const same = known.find((k) => !seen.has(k.id) && k.name === m.name && k.area === m.area);
+      m.id = same ? same.id : Number(db.prepare('INSERT INTO mesas(name, area, x, y, w, h, active) VALUES(?,?,?,?,?,?,0)').run(m.name, m.area, m.x, m.y, m.w, m.h).lastInsertRowid);
+      seen.add(m.id);
+    }
+    if (live) {
+      for (const m of old.mesas.filter((x) => !seen.has(x.id))) {
+        if (db.prepare("SELECT id FROM orders WHERE mesa_id = ? AND status = 'open'").get(m.id)) {
+          throw new HttpError(409, `${mesaLabel(m.name, m.area)} tiene una cuenta abierta`);
         }
-        db.prepare('UPDATE mesas SET active = 0 WHERE id = ?').run(mesaId);
-        audit(c.me.id, 'quitar_mesa', old.name);
-        continue;
-      }
-      const name = text(m.name, 12, 'el nombre de una mesa');
-      const icon = optText(m.icon, 8);
-      const shape = m.shape === 'round' ? 'round' : 'sq';
-      const b = box(m, 10);
-      const seats = m.seats == null ? null : Math.min(40, Math.max(0, Math.round(Number(m.seats) || 0)));
-      if (m.id) {
-        db.prepare('UPDATE mesas SET name=?, icon=?, shape=?, x=?, y=?, w=?, h=?, seats=COALESCE(?, seats) WHERE id=?').run(name, icon, shape, b.x, b.y, b.w, b.h, seats, id(m.id));
-      } else {
-        db.prepare('INSERT INTO mesas(name, icon, shape, x, y, w, h, seats) VALUES(?,?,?,?,?,?,?,?)').run(name, icon, shape, b.x, b.y, b.w, b.h, seats ?? 4);
+        audit(c.me.id, 'quitar_mesa', mesaLabel(m.name, m.area));
       }
     }
-    const dup = db.prepare('SELECT name FROM mesas WHERE active = 1 GROUP BY lower(name) HAVING COUNT(*) > 1').get();
-    if (dup) throw new HttpError(409, `Hay dos mesas con el nombre ${dup.name}`);
-    setSetting('secret_zones', JSON.stringify(drawn));
+
+    const name = meta.name === undefined && old ? old.name : text(meta.name, 20, 'el nombre de la plantilla');
+    // La primera es la de siempre: cubre los dias que no tengan otra.
+    const base = old && old.id === all[0].id;
+    const days = base ? [] : meta.days === undefined && old ? old.days
+      : [...new Set((Array.isArray(meta.days) ? meta.days : []).map(Number))].filter((d) => Number.isInteger(d) && d >= 0 && d <= 6);
+    const planId = old ? old.id : Number(db.prepare("INSERT INTO plans(name, data) VALUES(?, '{}')").run(name).lastInsertRowid);
+    db.prepare('UPDATE plans SET name = ?, days = ? WHERE id = ?').run(name, days.join(','), planId);
+    // Cada dia es de una sola plantilla: se queda con la ultima que lo pidio.
+    for (const p of all) {
+      const rest = p.days.filter((d) => !days.includes(d));
+      if (p.id !== planId && rest.length !== p.days.length) db.prepare('UPDATE plans SET days = ? WHERE id = ?').run(rest.join(','), p.id);
+    }
+    const data = { mesas, areas, zones: zoneList };
+    floor.saveData(planId, data);
+    if (live) floor.apply({ id: planId, ...data });
+    audit(c.me.id, 'plano', name);
+    return planId;
   });
+  floor.refreshPlan();
+  broadcast();
+  return { ok: true, plan: planId, live: floor.livePlanId() };
+});
+
+// Usar una plantilla hoy aunque sea de otro dia. Manana vuelve la que toca.
+route('POST', '/api/admin/plans/:id/today', 'admin', (c) => {
+  const plan = floor.plans().find((p) => p.id === c.params.id);
+  if (!plan) throw new HttpError(404, 'Esa plantilla ya no existe');
+  setSetting('secret_plan_today', JSON.stringify({ date: businessDate(Date.now()), plan: plan.id }));
+  floor.refreshPlan();
+  audit(c.me.id, 'plano_de_hoy', plan.name);
+  broadcast();
+  return { ok: true };
+});
+
+route('POST', '/api/admin/plans/:id/delete', 'admin', (c) => {
+  const all = floor.plans();
+  const plan = all.find((p) => p.id === c.params.id);
+  if (!plan) throw new HttpError(404, 'Esa plantilla ya no existe');
+  if (plan.id === all[0].id) throw new HttpError(409, 'La primera plantilla no se puede borrar');
+  db.prepare('DELETE FROM plans WHERE id = ?').run(plan.id);
+  audit(c.me.id, 'borrar_plantilla', plan.name);
+  floor.refreshPlan();
   broadcast();
   return { ok: true };
 });
@@ -664,21 +760,18 @@ route('POST', '/api/admin/print-test', 'admin', async () => {
   return printer.print(printer.ticketPrueba(settings), settings);
 });
 
-function businessDate(ms) {
-  const d = new Date(ms - DAY_CUT_HOUR * 3600 * 1000);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-
 function buildReport(dateStr) {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(dateStr || '') ? dateStr : businessDate(Date.now());
   const [y, m, d] = date.split('-').map(Number);
   const from = new Date(y, m - 1, d, DAY_CUT_HOUR).getTime();
   const to = new Date(y, m - 1, d + 1, DAY_CUT_HOUR).getTime();
   const byMethod = db.prepare(`
-    SELECT payment_method AS method, COUNT(*) AS count, SUM(total_cents) AS total_cents
-    FROM orders WHERE status = 'paid' AND closed_at >= ? AND closed_at < ?
-    GROUP BY payment_method ORDER BY payment_method`).all(from, to);
+    SELECT p.method, COUNT(DISTINCT o.id) AS count, SUM(p.amount_cents) AS total_cents
+    FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.status = 'paid' AND o.closed_at >= ? AND o.closed_at < ?
+    GROUP BY p.method ORDER BY p.method`).all(from, to);
+  // Una cuenta con dos formas de pago sale en las dos, pero es una sola cuenta.
+  const sold = db.prepare(`SELECT COUNT(*) AS count, COALESCE(SUM(total_cents), 0) AS total_cents
+    FROM orders WHERE status = 'paid' AND closed_at >= ? AND closed_at < ?`).get(from, to);
   const byProduct = db.prepare(`
     SELECT i.name, COUNT(*) AS qty, SUM(i.price_cents) AS amount_cents
     FROM order_items i JOIN orders o ON o.id = i.order_id
@@ -690,7 +783,7 @@ function buildReport(dateStr) {
     WHERE o.status = 'paid' AND o.closed_at >= ? AND o.closed_at < ?
     GROUP BY u.id ORDER BY total_cents DESC`).all(from, to);
   const cancelled = db.prepare(`
-    SELECT i.name, i.price_cents, i.cancelled_at AS at, u.name AS by_name, m.name AS mesa_name
+    SELECT i.name, i.price_cents, i.cancelled_at AS at, u.name AS by_name, ${LABEL} AS mesa_name
     FROM order_items i JOIN orders o ON o.id = i.order_id JOIN mesas m ON m.id = o.mesa_id
     LEFT JOIN users u ON u.id = i.cancelled_by
     WHERE i.cancelled_at >= ? AND i.cancelled_at < ? ORDER BY i.cancelled_at DESC`).all(from, to);
@@ -710,8 +803,8 @@ function buildReport(dateStr) {
     cancelled,
     log,
     open,
-    count: byMethod.reduce((s, r) => s + r.count, 0),
-    total_cents: byMethod.reduce((s, r) => s + r.total_cents, 0),
+    count: sold.count,
+    total_cents: sold.total_cents,
   };
 }
 

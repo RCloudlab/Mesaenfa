@@ -26,10 +26,6 @@ function fmtHour(ms) {
   return `${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
-function mesaLabel(name) {
-  return /^\d+$/.test(name) ? 'Mesa ' + name : name;
-}
-
 function header(settings) {
   const out = [{ t: 'brand', s: settings.bar_name }];
   if (settings.ticket_header) out.push({ t: 'center', s: settings.ticket_header });
@@ -43,7 +39,8 @@ function ticketCuenta(order, settings) {
   const out = [
     ...header(settings),
     { t: 'gap' },
-    { t: 'big', s: mesaLabel(order.mesa_name) },
+    { t: 'big', s: order.mesa_name },
+    ...(order.customer ? [{ t: 'center', s: 'A nombre de ' + order.customer, bold: true }] : []),
     { t: 'center', s: paid ? 'RECIBO DE PAGO' : 'CUENTA', bold: true },
     { t: 'rule' },
     { t: 'lr', l: 'Folio ' + String(order.id).padStart(5, '0'), r: fmtDay(when) },
@@ -56,10 +53,13 @@ function ticketCuenta(order, settings) {
     { t: 'total', l: 'TOTAL', r: money(order.total_cents) },
   ];
   if (paid) {
-    out.push({ t: 'lr', l: 'Pago', r: order.payment_method || '' });
-    if (order.received_cents) {
-      out.push({ t: 'lr', l: 'Recibido', r: money(order.received_cents) });
-      out.push({ t: 'lr', l: 'Cambio', r: money(order.received_cents - order.total_cents), bold: true });
+    const several = order.payments.length > 1;
+    for (const p of order.payments) {
+      out.push(several ? { t: 'lr', l: p.method, r: money(p.amount_cents) } : { t: 'lr', l: 'Pago', r: p.method });
+      if (p.received_cents && (!several || p.received_cents > p.amount_cents)) {
+        out.push({ t: 'lr', l: 'Recibido', r: money(p.received_cents) });
+        out.push({ t: 'lr', l: 'Cambio', r: money(p.received_cents - p.amount_cents), bold: true });
+      }
     }
   } else if (settings.ticket_tip === '1') {
     out.push({ t: 'gap' });

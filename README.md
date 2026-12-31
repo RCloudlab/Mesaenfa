@@ -39,6 +39,10 @@ Variables opcionales: `PORT`, `BARPOS_DATA` (carpeta de datos) y `TRUST_PROXY=1`
 - **Mesero:** entra con su PIN, elige la mesa en el mapa o en las tarjetas y toca los productos. El botón de abajo abre la cuenta para imprimir o cobrar.
 - **Encargado:** además ve **Editar plano** (debajo del mapa: arrastrar mesas, cambiarles número, tamaño y para cuántas personas son, agregar o quitar mesas, paredes y zonas) y los ajustes (productos, categorías, personal, corte, sistema).
 
+- **Zonas:** cada mesa es de una zona (Techo, Periqueras, Pasto) y cada zona numera desde 1. En Editar plano se cambian nombres y colores, y "1 2 3" vuelve a numerar la zona.
+- **Plantillas por día:** en Editar plano, **+ Plantilla** copia el acomodo y se eligen sus días; entra sola a las 6 am. La primera cubre los demás días y **Usar hoy** pone cualquiera solo por hoy. Una mesa con cuenta abierta sigue en el mapa hasta cobrarse.
+- **Nombre de la cuenta:** al tomar el pedido, "Agregar nombre". Sale en el mapa, en preparación, en los avisos y en el ticket.
+- **Dividir el pago:** al cobrar, una cuenta se puede pagar con varias formas de pago; el corte suma cada parte en la suya.
 - **Pedidos por rondas:** los productos se juntan y salen al tocar **Enviar**. Los comentarios (sin hielo, poco dulce...) se eligen con botones; se cambian en Administrar, Categorías.
 - **Preparación** (la campana): lista de rondas para barra o cocina. Al tocar **Listo** el producto queda entregado y se le avisa a quien lo pidió. En el mapa, el número de la esquina es lo que falta servir.
 - **Avisos:** con la app abierta salen arriba y suenan. Para recibirlos con el teléfono bloqueado hace falta https (Railway), agregar la app a inicio en iPhone (iOS 16.4 o más nuevo) y tocar "Activar avisos".
@@ -75,6 +79,7 @@ Todo vive en `barpos.db` dentro del volumen (o `data/` en local). Cada día se g
 - `server/index.js`: servidor web y archivos estáticos.
 - `server/api.js`: rutas y reglas del negocio.
 - `server/db.js`: tablas, migraciones y datos de ejemplo.
+- `server/floor.js`: zonas y plantillas del plano por día.
 - `server/auth.js`: teléfonos autorizados, PIN y sesiones.
 - `server/printer.js`: tickets.
 - `server/push.js`: notificaciones al teléfono.

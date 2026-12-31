@@ -7,6 +7,7 @@ const dos = (name, icon, ch, g) => [[`${name} CH`, icon, ch], [`${name} G`, icon
 const MENU = [
   ['Coctelería', '🍹', '#ff5d8f', 'barra',
     'Sin hielo, Poco hielo, Cargado, Suave, Poco dulce, Con tequila, Con mezcal, Con mineral, Con cerveza cero, Sin sal, Sin chile, Con popote', [
+      ...dos('Mojito de maracuyá', '🍹', 70, 130),
       ...dos('Mojito de coco', '🍹', 70, 130),
       ...dos('Mojito tradicional', '🍹', 70, 130),
       ...dos('Mojito de fresa', '🍹', 70, 130),
@@ -20,8 +21,12 @@ const MENU = [
       ['Vampiro', '🍹', 80],
       ['Piña colada', '🍹', 85],
       ['Malibú', '🍹', 80],
+      ['Perla negra', '🥃', 120],
+      ...dos('Mezcalada', '🍹', 70, 130),
       ['Alfonso XIII', '🍸', 85],
       ['Gin tonic', '🍸', 85],
+      ['Gin tonic granada', '🍸', 85],
+      ['Gin tonic mango', '🍸', 85],
       ['Baileys', '🥃', 100],
       ...dos('Miche infernal', '🔥', 70, 120),
       ...dos('Michelada tradicional', '🍻', 60, 100),
@@ -36,7 +41,7 @@ const MENU = [
       ['Etiqueta Negra', '🥃', 170],
       ['José Cuervo', '🥃', 60],
       ['Centenario Plata', '🥃', 70],
-      ['Tradicional Cristalino', '🥃', 140],
+      ['Maestro Dobel', '🥃', 150],
       ['1800 Reposado', '🥃', 100],
       ['1800 Cristalino', '🥃', 140],
       ['Don Julio 70', '🥃', 150],
@@ -47,6 +52,7 @@ const MENU = [
       ['Absolut Azul', '🥃', 70],
       ['Absolut Raspberry', '🥃', 70],
       ['Zaverich', '🥃', 55],
+      ['Jägermeister', '🥃', 90],
     ]],
   ['Cerveza', '🍺', '#f5b301', 'barra',
     'Bien fría, Al tiempo, Con vaso, Vaso escarchado, Con limón, Sin sal, Sin chile, Con popote', [
@@ -58,16 +64,57 @@ const MENU = [
       ['Michelob Ultra', '🍺', 40],
       ['Negra Especial', '🍺', 45],
       ['Latón Corona Extra', '🍺', 45],
-      ['Caguama', '🍺', 60],
-      ['Caguama 2x110', '🍻', 110],
+      ['Caguama', '🍺', 65],
+      ['Caguama 2x120', '🍻', 120],
+    ]],
+  ['Shots', '🥃', '#f43f5e', 'barra',
+    'Con limón y sal, Sin sal, Bien frío, Con sangrita', [
+      ['Blow Job', '🥃', 90],            // licor de café, Baileys y crema batida
+      ['Mangui', '🥃', 25],              // tequila, mango y Tajín
+      ['Shot de mezcal', '🥃', 70],
     ]],
   ['Comida', '🍗', '#fb923c', 'cocina',
     'Salsa BBQ, Salsa Búfalo, Mitad y mitad, Salsa aparte, De mantequilla, Naturales, Para llevar, Platos extra', [
       ['Alitas', '🍗', 110],
-      ['Boneless', '🍗', 110],
+      ['Boneless', '🍗', 120],
       ['Palomitas', '🥜', 35],
-      ['Papas a la francesa', '🍟', 35],
-      ['Bolsa Sabritas', '🍟', 30],
+      ['Papas a la francesa', '🍟', 55],
+      ['Bolsa Sabritas', '🍟', 35],
+      ['Sopa Maruchan', '🥗', 45],
+    ]],
+  ['Otras', '🥤', '#60a5fa', 'barra',
+    'Sin hielo, Poco hielo, Al tiempo, Con limón, Con popote, Con vaso', [
+      ['Agua', '💧', 25],
+      ['Agua mineral 355 ml', '💧', 25],
+      ['Agua mineral 210 ml', '💧', 20],
+      ['Refresco 600 ml', '🥤', 35],
+      ['Refresco 300 ml', '🥤', 28],
+    ]],
+  // El nombre lleva "Botella" para no confundirla con la cuba en la cuenta ni en el ticket.
+  ['Botellas', '🍾', '#34d399', 'barra',
+    'Con hielo, Con refrescos, Con agua mineral, Con jugo, Vasos extra', [
+      ['Botella Red Label', '🍾', 950],
+      ["Botella Jack Daniel's", '🍾', 1050],
+      ['Botella Old Parr', '🍾', 1400],
+      ['Botella Etiqueta Negra', '🍾', 1800],
+      ['Botella José Cuervo', '🍾', 700],
+      ['Botella Centenario Plata', '🍾', 800],
+      ['Botella Maestro Dobel', '🍾', 1600],
+      ['Botella 1800 Reposado', '🍾', 1600],
+      ['Botella 1800 Cristalino', '🍾', 1700],
+      ['Botella Don Julio 70', '🍾', 1800],
+      ['Botella Capitán Morgan', '🍾', 600],
+      ['Botella Bacardí Blanco', '🍾', 650],
+      ['Botella Torres 5', '🍾', 600],
+      ['Botella Torres 10', '🍾', 700],
+      ['Botella Absolut Azul', '🍾', 650],
+      ['Botella Absolut Raspberry', '🍾', 650],
+      ['Botella Martell VSOP', '🍾', 2000],
+      ['Botella Zaverich', '🍾', 500],
+      ['Botella Malibú', '🍾', 900],
+      ['Botella Barullo', '🍾', 900],
+      ['Botella Baileys', '🍾', 900],
+      ['Botella Hennessy VSOP', '🍾', 2100],
     ]],
 ];
 
@@ -86,4 +133,8 @@ const DEMO = {
   Cover: 100, Cigarros: 90, Hielo: 30, Descorche: 300, 'Billar 1 hora': 80,
 };
 
-module.exports = { MENU, DEMO };
+// Lo que cambio de precio o de nombre respecto a la primera carta (version 2 del menu).
+const CARTA_2 = { Boneless: 110, 'Papas a la francesa': 35, 'Bolsa Sabritas': 30, Caguama: 60, 'Caguama 2x120': 110 };
+const RENAMED_2 = { 'Caguama 2x110': 'Caguama 2x120' };
+
+module.exports = { MENU, DEMO, CARTA_2, RENAMED_2 };
