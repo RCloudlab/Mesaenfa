@@ -2,6 +2,7 @@
 const { DatabaseSync } = require('node:sqlite');
 const path = require('path');
 const fs = require('fs');
+const { MENU, DEMO } = require('./menu');
 
 // En Railway los datos viven en el volumen (RAILWAY_VOLUME_MOUNT_PATH); en local, en data/.
 const DATA_DIR = process.env.BARPOS_DATA || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, '..', 'data');
@@ -205,61 +206,42 @@ function audit(userId, action, detail) {
     .run(userId ?? null, action, detail || '', Date.now());
 }
 
-// Menu de ejemplo de un bar: los precios (en pesos) son de muestra y se cambian en Administrar.
-const MENU = [
-  ['Cerveza', '🍺', '#f5b301', [['Cerveza', '🍺', 45], ['Michelada', '🍻', 70], ['Chelada', '🍻', 60], ['Clamato', '🍻', 75],
-    ['Corona', '🍺', 45], ['Victoria', '🍺', 45], ['Pacífico', '🍺', 45], ['Modelo Especial', '🍺', 50], ['Negra Modelo', '🍺', 50],
-    ['Tecate', '🍺', 40], ['Indio', '🍺', 40], ['XX Lager', '🍺', 45], ['Ultra', '🍺', 55], ['Heineken', '🍺', 55], ['Cubeta 10', '🧊', 400]]],
-  ['Tragos', '🍸', '#a78bfa', [['Tequila', '🥃', 80], ['Cuba', '🍹', 90], ['Paloma', '🍹', 90], ['Margarita', '🍸', 110], ['Mojito', '🍹', 110],
-    ['Piña colada', '🍹', 110], ['Gin tonic', '🍸', 130], ['Vodka tonic', '🍸', 110], ['Whisky', '🥃', 120], ['Mezcal', '🥃', 100],
-    ['Vampiro', '🍹', 90], ['Cantarito', '🍹', 110], ['Azulito', '🍹', 90], ['Carajillo', '☕', 130], ['Perla negra', '🥃', 130], ['Copa de vino', '🍷', 100]]],
-  ['Shots', '🥃', '#ff5d8f', [['Shot de tequila', '🥃', 60], ['Shot de mezcal', '🥃', 70], ['Jägermeister', '🥃', 90], ['Kamikaze', '🥃', 70], ['Muppet', '🥃', 70], ['Cucaracha', '🔥', 90]]],
-  ['Botellas', '🍾', '#34d399', [['Tequila Jimador', '🍾', 1100], ['Don Julio 70', '🍾', 2200], ['Mezcal 400 Conejos', '🍾', 1400], ['Bacardí', '🍾', 1000],
-    ['Absolut', '🍾', 1200], ['Smirnoff', '🍾', 900], ['Red Label', '🍾', 1300], ["Buchanan's 12", '🍾', 2000], ['Ginebra', '🍾', 1300], ['Vino tinto', '🍷', 600]]],
-  ['Sin alcohol', '🥤', '#60a5fa', [['Refresco', '🥤', 35], ['Agua', '💧', 25], ['Agua mineral', '💧', 35], ['Limonada', '🍋', 45], ['Jugo', '🧃', 40],
-    ['Energizante', '🥤', 70], ['Piñada', '🍹', 70], ['Café', '☕', 35]]],
-  ['Botanas', '🍟', '#fb923c', [['Papas', '🍟', 60], ['Alitas', '🍗', 130], ['Boneless', '🍗', 140], ['Nachos', '🧀', 100], ['Dedos de queso', '🧀', 110],
-    ['Hamburguesa', '🍔', 130], ['Hot dog', '🌭', 70], ['Tacos', '🌮', 90], ['Pizza', '🍕', 150], ['Cacahuates', '🥜', 40]]],
-  ['Extras', '⭐', '#7bd88f', [['Cover', '⭐', 100], ['Cigarros', '🚬', 90], ['Hielo', '🧊', 30], ['Descorche', '🍾', 300], ['Billar 1 hora', '🎱', 80]]],
-];
-
-// Se carga una sola vez. Lo que ya exista con ese nombre se respeta tal cual.
+// Carga el menu base (menu.js) una sola vez. Al bar que traia el menu inventado de la
+// primera version se le retira: lo que nadie edito toma el precio de la carta o se oculta
+// (nada se borra, sus ventas siguen en el corte). Lo que el encargado cambio se respeta.
 function loadMenu() {
-  if (getSecret('menu')) return;
+  const version = getSecret('menu');
+  if (version === '2') return;
   tx(() => {
-    MENU.forEach(([name, icon, color, prods], i) => {
-      const old = db.prepare('SELECT id FROM categories WHERE name = ? COLLATE NOCASE').get(name);
+    const free = new Set();   // productos inventados que nadie ha tocado
+    if (version === '1') {
+      for (const p of db.prepare('SELECT id, name, price_cents FROM products WHERE active = 1 AND stock IS NULL').all()) {
+        if (DEMO[p.name] * 100 === p.price_cents) free.add(p.id);
+      }
+      for (const pid of free) db.prepare('UPDATE products SET active = 0 WHERE id = ?').run(pid);
+      db.prepare('UPDATE categories SET sort = sort + ?').run(MENU.length);
+    }
+    MENU.forEach(([name, icon, color, station, notes, prods], i) => {
+      const old = db.prepare('SELECT id, notes FROM categories WHERE name = ? COLLATE NOCASE').get(name);
       const catId = old ? old.id
-        : Number(db.prepare('INSERT INTO categories(name, icon, sort, color) VALUES(?,?,?,?)').run(name, icon, i, color).lastInsertRowid);
-      if (old) db.prepare('UPDATE categories SET sort = ? WHERE id = ?').run(i, catId);
+        : Number(db.prepare('INSERT INTO categories(name, icon, sort, color, station) VALUES(?,?,?,?,?)').run(name, icon, i, color, station).lastInsertRowid);
+      db.prepare('UPDATE categories SET sort = ?, notes = ? WHERE id = ?').run(i, (old && old.notes) || notes, catId);
       for (const [pn, pi, price] of prods) {
-        if (db.prepare('SELECT 1 FROM products WHERE name = ? COLLATE NOCASE').get(pn)) continue;
-        db.prepare('INSERT INTO products(category_id, name, icon, price_cents) VALUES(?,?,?,?)').run(catId, pn, pi, price * 100);
+        const cents = price * 100;
+        const p = db.prepare('SELECT id FROM products WHERE name = ? COLLATE NOCASE').get(pn);
+        if (!p) db.prepare('INSERT INTO products(category_id, name, icon, price_cents) VALUES(?,?,?,?)').run(catId, pn, pi, cents);
+        else if (free.has(p.id)) {
+          db.prepare("UPDATE products SET category_id = ?, name = ?, icon = ?, price_cents = ?, active = 1, station = '' WHERE id = ?").run(catId, pn, pi, cents, p.id);
+        }
       }
     });
-    setSetting('secret_menu', '1');
+    setSetting('secret_menu', '2');
   });
 }
 loadMenu();
 
-// Al estrenar las rondas: donde se prepara cada cosa y sus comentarios rapidos.
-if (newStations) {
-  const NOTES = {
-    Cerveza: 'Bien fría, Al tiempo, Con vaso, Vaso escarchado, Con limón, Sin sal, Sin chile, Con popote',
-    Tragos: 'Sin hielo, Poco hielo, Cargado, Suave, Poco dulce, Sin azúcar, Con agua mineral, Con refresco, Sin limón, Con popote',
-    Shots: 'Con limón y sal, Sin sal, Bien frío, Con sangrita',
-    Botellas: 'Con hielo, Con refrescos, Con agua mineral, Con jugo, Vasos extra',
-    'Sin alcohol': 'Sin hielo, Poco hielo, Al tiempo, Con limón, Sin azúcar, Con popote, Con vaso',
-    Botanas: 'Sin cebolla, Sin picante, Muy picante, Salsa aparte, Sin crema, Sin queso, Para llevar, Platos extra',
-  };
-  tx(() => {
-    for (const [name, notes] of Object.entries(NOTES)) db.prepare('UPDATE categories SET notes = ? WHERE name = ? COLLATE NOCASE').run(notes, name);
-    db.exec("UPDATE categories SET station = 'cocina' WHERE name = 'Botanas' COLLATE NOCASE");
-    db.exec("UPDATE products SET station = 'no' WHERE name IN ('Cover', 'Descorche', 'Billar 1 hora')");
-    // Lo vendido antes de esta version ya se sirvio.
-    db.exec('UPDATE order_items SET ready_at = added_at, delivered_at = added_at WHERE delivered_at IS NULL');
-  });
-}
+// Al estrenar las rondas: lo vendido antes de esa version ya se sirvio.
+if (newStations) db.exec('UPDATE order_items SET ready_at = added_at, delivered_at = added_at WHERE delivered_at IS NULL');
 
 // Plano del bar, segun el croquis del local. El mapa es un cuadrado de 100 x 100:
 // [x, y, ancho, alto]. El primer lugar es la mesa larga del centro.

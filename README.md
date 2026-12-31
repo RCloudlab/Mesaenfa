@@ -44,6 +44,7 @@ Variables opcionales: `PORT`, `BARPOS_DATA` (carpeta de datos) y `TRUST_PROXY=1`
 - **Avisos:** con la app abierta salen arriba y suenan. Para recibirlos con el teléfono bloqueado hace falta https (Railway), agregar la app a inicio en iPhone (iOS 16.4 o más nuevo) y tocar "Activar avisos".
 - **Puesto "Prepara":** esa persona entra directo a Preparación. Cada categoría o producto dice si va a barra, a cocina o no se prepara.
 - **Otra ronda:** repite la última ronda de la mesa. **Efectivo:** calcula el cambio.
+- **Menú base:** la carta de Club Hell, en `server/menu.js`. Se carga una sola vez; después todo se cambia en Administrar. CH y G son tamaño chico y grande.
 - El plano inicial sigue el croquis del local (`PLAN` en `server/db.js`) y se aplica una sola vez.
 
 ## Seguridad
